@@ -1,7 +1,6 @@
 """Compatibility facade and standalone renderer for the deduplication V2 plan."""
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -15,19 +14,12 @@ from typing import Callable, Optional
 from .dedup_plan import Recipe, SegmentRecipe, build_recipe, normalize_filter, summary as recipe_summary
 from .ffmpeg import FFMPEG, FFPROBE, run_process
 from .hardware import session_for
+from .render_utils import derive_variant_seed, replace_with_retry, unlink_with_retry
 
 
-# The recipe format is V2. Random-cover selection deliberately keeps using the
-# original seed namespace below so enabling V2 does not reshuffle first frames.
 VARIANT_VERSION = "creative-variant-v2"
-_SEED_NAMESPACE = "creative-variant-v1"
 _MAX_SEGMENTS = 32
 _PROBE_TIMEOUT_SECONDS = 30.0
-
-
-def derive_variant_seed(base_seed: int, task_name: str, output_index: int) -> int:
-    value = f"{_SEED_NAMESPACE}:{base_seed}:{task_name}:{output_index}".encode("utf-8")
-    return int.from_bytes(hashlib.sha256(value).digest()[:8], "big")
 
 
 def parse_resolution(config: dict) -> tuple[int, int]:
@@ -489,30 +481,8 @@ class VideoVariantProcessor:
         os.link(temporary, destination)
         VideoVariantProcessor._unlink_with_retry(temporary)
 
-    @staticmethod
-    def _replace_with_retry(temp_path: Path, destination: Path, attempts: int = 24, delay: float = 0.25):
-        """Replace a completed host output after transient Windows file locks clear."""
-        last_error: OSError | None = None
-        for attempt in range(attempts):
-            try:
-                os.replace(temp_path, destination)
-                return
-            except OSError as exc:
-                last_error = exc
-                if attempt + 1 < attempts:
-                    time.sleep(delay)
-        if last_error:
-            raise last_error
-
-    @staticmethod
-    def _unlink_with_retry(path: Path, attempts: int = 12, delay: float = 0.25):
-        for attempt in range(attempts):
-            try:
-                path.unlink(missing_ok=True)
-                return
-            except OSError:
-                if attempt + 1 < attempts:
-                    time.sleep(delay)
+    _replace_with_retry = staticmethod(replace_with_retry)
+    _unlink_with_retry = staticmethod(unlink_with_retry)
 
     @staticmethod
     def _run(

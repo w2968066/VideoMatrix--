@@ -277,14 +277,13 @@ class FusedCoverTests(unittest.TestCase):
                 self.assertTrue(core.output_configs[1]['_output_warnings'])
                 self.assertNotIn('[v_cover]', commands[-1][commands[-1].index('-filter_complex') + 1])
 
-    def test_dedup_blend_fallback_keeps_cover_and_same_settings(self):
-        core = self.core('fallback', enable_variants=True, variant_color=True, variant_seed=3,
-                         variant_blend_enabled=True, variant_blend_path=str(self.source))
+    def test_variant_fallback_keeps_cover_and_same_settings(self):
+        core = self.core('fallback', enable_variants=True, variant_seed=3)
         output, commands = self.render(core, failures=1)
         self.assertEqual(len(commands), 2)
         graph = commands[-1][commands[-1].index('-filter_complex') + 1]
         self.assertIn('[6:v]setpts=PTS-STARTPTS,setsar=1[cover_frame]', graph)
-        self.assertNotIn('dedup_', graph)
+        self.assertNotIn('yidao_', graph)
         self.assertFalse(core.output_configs[1]['_cover_applied'].get('skipped'))
         self.assertTrue(core.output_configs[1]['_variant_applied']['skipped'])
         self.assertTrue(Path(output).is_file())

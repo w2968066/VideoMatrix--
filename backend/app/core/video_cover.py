@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .ffmpeg import FFMPEG, FFPROBE, run_process
-from .video_variant import VideoVariantProcessor
+from .render_utils import replace_with_retry, unlink_with_retry
 from .hardware import session_for
 from .source_framing import source_crop_filter
 
@@ -200,14 +200,14 @@ class RandomCoverProcessor:
         ok, error = session_for(config).run(
             base, ["-b:v", str(config.get("bitrate", "8000k")), "-f", "mp4", str(video_temp_path)],
             '随机封面', is_cancelled, on_process,
-            runner=lambda command: VideoVariantProcessor._run(command, is_cancelled, on_process),
+            runner=lambda command: run_process(command, is_cancelled, on_process),
         )
         if not ok:
-            VideoVariantProcessor._unlink_with_retry(video_temp_path)
+            unlink_with_retry(video_temp_path)
             return False, error or "随机封面处理失败", summary
 
         if is_cancelled and is_cancelled():
-            VideoVariantProcessor._unlink_with_retry(video_temp_path)
+            unlink_with_retry(video_temp_path)
             return False, "已停止", summary
         mux_command = [
             FFMPEG, "-y", "-copyts", "-i", str(video_temp_path),
@@ -219,10 +219,10 @@ class RandomCoverProcessor:
             "-map", "0:v:0", "-map", "1:a?", "-map_metadata", "1",
             "-c", "copy", "-copytb", "1", "-avoid_negative_ts", "disabled", "-f", "mp4", str(temp_path),
         ])
-        ok, error = VideoVariantProcessor._run(mux_command, is_cancelled, on_process)
-        VideoVariantProcessor._unlink_with_retry(video_temp_path)
+        ok, error = run_process(mux_command, is_cancelled, on_process)
+        unlink_with_retry(video_temp_path)
         if not ok:
-            VideoVariantProcessor._unlink_with_retry(temp_path)
+            unlink_with_retry(temp_path)
             return False, error or "随机封面封装失败", summary
 
         try:
@@ -232,21 +232,21 @@ class RandomCoverProcessor:
                 str(temp_path), checked_video or {}, duration, fps_value, is_cancelled, on_process,
             ) if checked_video else 0
         except (OSError, RuntimeError, ValueError) as exc:
-            VideoVariantProcessor._unlink_with_retry(temp_path)
+            unlink_with_retry(temp_path)
             return False, str(exc), summary
         if (
             not checked or not temp_path.exists() or temp_path.stat().st_size < 1024
             or not checked_video or int(checked_video.get("width") or 0) != width
             or int(checked_video.get("height") or 0) != height or checked_frames != output_frame_count
         ):
-            VideoVariantProcessor._unlink_with_retry(temp_path)
+            unlink_with_retry(temp_path)
             return False, "随机封面输出校验失败", summary
         if is_cancelled and is_cancelled():
-            VideoVariantProcessor._unlink_with_retry(temp_path)
+            unlink_with_retry(temp_path)
             return False, "已停止", summary
         try:
-            VideoVariantProcessor._replace_with_retry(temp_path, source)
+            replace_with_retry(temp_path, source)
             return True, None, summary
         except OSError as exc:
-            VideoVariantProcessor._unlink_with_retry(temp_path)
+            unlink_with_retry(temp_path)
             return False, str(exc), summary

@@ -1,4 +1,6 @@
 import { cn } from '../lib/utils'
+import { usePrivacy } from '../privacy'
+import { PrivatePathInput } from './PrivacyControl'
 
 // ─── Asset type icons ─────────────────────────────────────────────────────────
 export const AssetIcons = {
@@ -78,6 +80,7 @@ interface AssetCardProps {
 }
 
 export function AssetCard({ kind, label, inputLabel, value, count, required, onBrowse, onChange, onOpen, onClear, pickAction = '浏览', secondaryAction, onSecondaryAction, enabled, onEnabledChange, bodyOnly, onBodyOnlyChange }: AssetCardProps) {
+  const privacy = usePrivacy(state => state.enabled)
   const filled = !!value
 
   return (
@@ -94,10 +97,10 @@ export function AssetCard({ kind, label, inputLabel, value, count, required, onB
         <button
           type="button"
           onClick={onOpen}
-          disabled={!filled || !onOpen}
+          disabled={privacy || !filled || !onOpen}
           title={filled ? '打开路径' : undefined}
           className={cn(
-            'w-6 h-6 rounded-[4px] flex items-center justify-center shrink-0 transition-colors',
+            'w-6 h-6 rounded-[4px] flex items-center justify-center shrink-0 transition-colors disabled:cursor-not-allowed disabled:opacity-40',
             filled
               ? 'bg-accent/12 text-accent ring-1 ring-inset ring-accent/22 hover:bg-accent/20'
               : 'bg-foreground/[0.03] text-muted-foreground',
@@ -112,7 +115,7 @@ export function AssetCard({ kind, label, inputLabel, value, count, required, onB
           <FeatureHelp topic={kind} title={kind === 'bgm' && label === 'BGM' ? 'BGM 配乐' : label} />
           {required && !filled && <span className="ml-1 text-hot/85">必填</span>}
         </span>
-        <input
+        <PrivatePathInput
           aria-label={inputLabel || (kind === 'bgm' ? 'BGM 路径' : label)}
           value={value}
           onChange={(e) => onChange(e.target.value)}
@@ -128,7 +131,9 @@ export function AssetCard({ kind, label, inputLabel, value, count, required, onB
         <button
           type="button"
           onClick={onBrowse}
-          className="h-7 shrink-0 rounded-[4px] border border-border/[0.08] bg-foreground/[0.015] px-3 text-[11px] text-foreground/85 hover:border-accent/50 hover:text-accent"
+          disabled={privacy}
+          title={privacy ? '关闭隐私模式后可浏览路径' : undefined}
+          className="h-7 shrink-0 rounded-[4px] border border-border/[0.08] bg-foreground/[0.015] px-3 text-[11px] text-foreground/85 hover:border-accent/50 hover:text-accent disabled:cursor-not-allowed disabled:opacity-40"
         >
           {pickAction}
         </button>
@@ -136,7 +141,8 @@ export function AssetCard({ kind, label, inputLabel, value, count, required, onB
           <button
             type="button"
             onClick={onSecondaryAction}
-            className="h-7 shrink-0 rounded-[4px] border border-border/[0.08] bg-foreground/[0.015] px-3 text-[11px] text-foreground/85 hover:border-accent/50 hover:text-accent"
+            disabled={privacy}
+            className="h-7 shrink-0 rounded-[4px] border border-border/[0.08] bg-foreground/[0.015] px-3 text-[11px] text-foreground/85 hover:border-accent/50 hover:text-accent disabled:cursor-not-allowed disabled:opacity-40"
           >
             {secondaryAction}
           </button>
@@ -180,7 +186,8 @@ export function AssetCard({ kind, label, inputLabel, value, count, required, onB
           <button
             type="button"
             onClick={(e) => { e.stopPropagation(); onClear() }}
-            className="h-7 shrink-0 rounded-[4px] border border-border/[0.07] bg-foreground/[0.01] px-2.5 text-[11px] text-muted-foreground hover:border-hot/40 hover:text-hot"
+            disabled={privacy}
+            className="h-7 shrink-0 rounded-[4px] border border-border/[0.07] bg-foreground/[0.01] px-2.5 text-[11px] text-muted-foreground hover:border-hot/40 hover:text-hot disabled:cursor-not-allowed disabled:opacity-40"
             aria-label="清除"
           >
             清除

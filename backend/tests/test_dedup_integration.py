@@ -10,7 +10,7 @@ from unittest.mock import patch
 from app.core.dedup_blend import prepare_blend
 from app.core.ffmpeg import FFMPEG, FFPROBE, probe_media, render_video
 from app.core.video_matrix import SharedMediaCache, VideoMatrixCore
-from app.core.video_variant import VideoVariantProcessor
+from app.core.yidaobujian import VERSION, master_to_sliders, sample_params
 
 
 def ffmpeg(*args):
@@ -76,34 +76,33 @@ class DedupProductionTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(self.source.read_bytes()).hexdigest(), self.source_digest)
         return path, commands
 
-    def test_fused_render_keeps_timeline_audio_sources_and_one_encode(self):
+    def test_fused_render_preserves_dimensions_and_uses_one_encode(self):
         base, _ = self.render(self.make_core('base'))
-        core = self.make_core('variant', enable_variants=True, variant_color=True, variant_mirror=True)
+        core = self.make_core('variant', enable_variants=True)
         variant, commands = self.render(core)
         self.assertEqual(len(commands), 1)
         self.assertEqual(commands[0].count('-i'), 6)
         graph = commands[0][commands[0].index('-filter_complex') + 1]
-        self.assertEqual(graph.count('scale='), 3)
-        self.assertEqual(graph.count('concat='), 1)
-        self.assertNotIn('split=', graph)
-        self.assertNotIn('tmix', graph)
-        self.assertEqual(audio_hash(base), audio_hash(variant))
-        before = next(s for s in probe_media(base)['streams'] if s['codec_type'] == 'video')
-        after = next(s for s in probe_media(variant)['streams'] if s['codec_type'] == 'video')
-        for key in ('width', 'height', 'duration', 'nb_frames', 'avg_frame_rate'):
-            self.assertEqual(before[key], after[key], key)
-        self.assertNotEqual(Path(base).read_bytes(), Path(variant).read_bytes())
-        self.assertIn('_variant_applied', core.output_configs[1])
+        self.assertIn('drawbox=', graph)
+        self.assertIn('highpass=', graph)
+        self.assertIn('colorbalance=', graph)
+        self.assertNotIn('lenscorrection=', graph)
+        self.assertNotIn('vignette=', graph)
+        self.assertNotEqual(audio_hash(base), audio_hash(variant))
+        video = next(s for s in probe_media(variant)['streams'] if s['codec_type'] == 'video')
+        self.assertEqual((video['width'], video['height']), (256, 192))
+        self.assertEqual(core.output_configs[1]['_variant_applied']['version'], VERSION)
+        self.assertFalse(core.output_configs[1]['_variant_applied']['skipped'])
         self.assertEqual(len(list(Path(variant).parent.glob('*.mp4'))), 1)
 
-    def test_off_never_prepares_recipe_or_probes_stale_blend_path(self):
+    def test_off_bypasses_engine_and_ignores_stale_blend_path(self):
         core = self.make_core('disabled', variant_blend_enabled=True, variant_blend_path='missing')
-        with patch('app.core.dedup_plan.build_recipe', side_effect=AssertionError('must bypass')), \
-             patch.object(core, '_probe_variant_input', side_effect=AssertionError('must bypass')):
+        with patch('app.core.yidaobujian.compose', side_effect=AssertionError('must bypass')):
             _, commands = self.render(core)
         graph = commands[0][commands[0].index('-filter_complex') + 1]
         self.assertIn('fps=24,scale=256:192:force_original_aspect_ratio=increase,crop=256:192,setsar=1,format=yuv420p[v0]', graph)
         self.assertNotIn('_variant_applied', core.output_configs[1])
+
 
     def test_graph_failure_retries_identical_base_selection_once(self):
         core = self.make_core('fallback', enable_variants=True, variant_color=True,
@@ -140,26 +139,50 @@ class DedupProductionTests(unittest.TestCase):
             self.assertFalse(core.render_single_video(1))
         self.assertEqual(render.call_count, 1)
 
-    def test_blend_loop_freeze_and_short_skip_preserve_main_audio_and_duration(self):
-        base, _ = self.render(self.make_core('blend-base'))
-        for eof in ('loop', 'freeze', 'error'):
-            with self.subTest(eof=eof):
-                core = self.make_core('blend-' + eof, enable_variants=True, variant_crop=False,
-                                      variant_blend_enabled=True, variant_blend_path=str(self.b),
-                                      variant_blend_eof=eof, variant_blend_opacity=.1)
+    def test_upstream_master_and_three_stage_timing(self):
+        self.assertEqual(master_to_sliders(40), dict(
+            cq=16, motion_crop_pct=5.0, color_light_pct=25, speed_ramp_pct=4.0,
+            audio_pct=40, audio_offset_ms=0,
+        ))
+        for strength, silent in ((0, False), (40, False), (100, False), (100, True)):
+            with self.subTest(strength=strength, silent=silent):
+                core = self.make_core('timing-' + str(strength) + str(silent),
+                                      enable_variants=True, variant_master_pct=strength,
+                                      vol_orig=0 if silent else 70, vol_hook_orig=0 if silent else 100)
+                core.hook_pool[0]['duration'] = 2.0
+                core.config['t_hook'] = 2.0
+                for clip in core.body_pool:
+                    clip.update(start=0., duration=2.0)
                 out, commands = self.render(core)
                 self.assertEqual(len(commands), 1)
-                self.assertEqual(audio_hash(base), audio_hash(out))
-                video = next(s for s in probe_media(out)['streams'] if s['codec_type'] == 'video')
-                self.assertEqual(int(video['nb_frames']), 48)
-                if eof == 'error':
-                    self.assertIn('短于主片', core.output_configs[1]['_variant_warnings'][0])
-                    self.assertEqual(commands[0].count('-i'), 6)
-                else:
-                    self.assertNotIn('_variant_warnings', core.output_configs[1])
-                    self.assertEqual(commands[0].count('-i'), 7)
+                command = commands[0]
+                graph = command[command.index('-filter_complex') + 1]
+                self.assertIn('drawbox=', graph)
+                self.assertNotIn('vignette=', graph)
+                self.assertNotIn('lenscorrection=', graph)
+                self.assertNotIn('bilinear=0', graph)
+                self.assertEqual("setpts='if(lt(T," in graph, strength > 0)
+                self.assertEqual('adelay=' in graph, strength == 100 and not silent)
+                applied = core.output_configs[1]['_variant_applied']
+                self.assertFalse(applied['skipped'])
+                if strength > 0:
+                    params = sample_params(
+                        dict(width=256, height=192, fps=24, duration=6., has_audio=not silent, sample_rate=44100),
+                        applied['seed'], {**master_to_sliders(strength), 'force_9_16': False},
+                    )
+                    color = ':'.join(f'{key}={params[f"cb_{key}"]:.4f}'
+                                     for key in ('rs', 'gs', 'bs', 'rm', 'gm', 'bm'))
+                    self.assertNotIn('lens_k1', params)
+                    self.assertFalse(any(key.startswith('vignette_') for key in params))
+                    self.assertIn(f'colorbalance={color},', graph)
+                streams = {item['codec_type']: item for item in probe_media(out)['streams']}
+                self.assertEqual('audio' in streams, not silent)
+                expected = float(command[command.index('-t') + 1])
+                self.assertAlmostEqual(float(streams['video']['duration']), expected, delta=.10)
+                if not silent:
+                    self.assertAlmostEqual(float(streams['audio']['duration']), expected, delta=.10)
 
-    def test_grouped_and_original_durations_drive_actual_recipe(self):
+    def test_grouped_original_duration_reaches_the_composed_graph(self):
         core = self.make_core('grouped', enable_variants=True, hook_full_duration=True,
                               body_mode='grouped', body_groups=[
                                   dict(enabled=True, folder='one', clip_count=1, clip_duration=2, full_duration=True),
@@ -167,10 +190,11 @@ class DedupProductionTests(unittest.TestCase):
                               ])
         core.hook_pool[0]['duration'] = .75
         core.body_group_pools = [[{**core.body_pool[0], 'duration': .75}], [core.body_pool[1]]]
-        self.render(core)
-        parts = core.output_configs[1]['_variant_applied']['parameters']
-        self.assertEqual([p['duration'] for p in parts], [.75, .75, .5])
-        self.assertEqual([p['start'] for p in parts], [0, .75, 1.5])
+        _, commands = self.render(core)
+        graph = commands[0][commands[0].index('-filter_complex') + 1]
+        self.assertEqual(core.output_configs[1]['total_duration'], 2.)
+        self.assertIn('[vout_base]trim=start=0.000:end=2.000', graph)
+
 
     def test_three_bgm_voice_subtitle_watermark_keep_audio_and_order(self):
         watermark = self.root / 'watermark.png'
@@ -198,11 +222,10 @@ class DedupProductionTests(unittest.TestCase):
             if enabled:
                 self.assertEqual(len(commands), 1)
                 graph = commands[0][commands[0].index('-filter_complex') + 1]
-                self.assertLess(graph.index('blend='), graph.index('subtitles='))
-                self.assertLess(graph.index('subtitles='), graph.index('overlay='))
-                self.assertIn('[11:0]', graph, 'B must be appended after all original audio/overlay inputs')
-                self.assertIn('[12:v]setpts=PTS-STARTPTS,setsar=1[cover_frame]', graph)
-        self.assertEqual(audio_hash(output_paths[0]), audio_hash(output_paths[1]))
+                self.assertLess(graph.index('subtitles='), graph.index('[yidao_in_v]'))
+                self.assertLess(graph.index('overlay='), graph.index('[yidao_in_v]'))
+                self.assertIn('[11:v]setpts=PTS-STARTPTS,setsar=1[cover_frame]', graph)
+        self.assertNotEqual(audio_hash(output_paths[0]), audio_hash(output_paths[1]))
 
     def test_full_bgm_duration_uses_fitted_body_recipe(self):
         core = self.make_core('bgm-duration', enable_variants=True, duration_mode='bgm')
@@ -211,22 +234,15 @@ class DedupProductionTests(unittest.TestCase):
         path, _ = self.render(core)
         cfg = core.output_configs[1]
         self.assertEqual(cfg['total_duration'], 2.5)
-        self.assertEqual(sum(p['duration'] for p in cfg['_variant_applied']['parameters']), 2.5)
+        self.assertFalse(cfg['_variant_applied']['skipped'])
         video = next(s for s in probe_media(path)['streams'] if s['codec_type'] == 'video')
         self.assertEqual(int(video['nb_frames']), 60)
+        baseline = self.make_core('bgm-duration-base', duration_mode='bgm')
+        baseline.body_pool = core.body_pool
+        baseline.bgm_pool = core.bgm_pool
+        base_path, _ = self.render(baseline)
+        self.assertEqual(audio_hash(base_path), audio_hash(path))
 
-    def test_blend_probe_excludes_attached_picture_and_is_cached(self):
-        core = self.make_core('probe')
-        with patch('app.core.video_variant.VideoVariantProcessor._probe_media', wraps=VideoVariantProcessor._probe_media) as probe:
-            first = core._probe_variant_input(str(self.b))
-            second = core._probe_variant_input(str(self.b))
-        self.assertEqual(first, second)
-        self.assertEqual(probe.call_count, 1)
-        info = {'streams': [dict(index=0, codec_type='video', disposition={'attached_pic': 1}),
-                            dict(index=2, codec_type='video', duration='2')], 'format': {}}
-        blend = prepare_blend(dict(variant_blend_enabled=True, variant_blend_path=str(self.b),
-                                   total_duration=2, t_hook=1, fps=24), lambda path: info)
-        self.assertEqual(blend.stream_index, 2)
 
     def test_unknown_b_video_length_is_not_taken_from_longer_audio(self):
         info = {'streams': [dict(index=0, codec_type='video'),
@@ -237,14 +253,6 @@ class DedupProductionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '无法快速确认'):
             prepare_blend(config, lambda path: info)
         self.assertIsNotNone(prepare_blend({**config, 'variant_blend_eof': 'loop'}, lambda path: info))
-
-    def test_bad_b_probe_is_cached_for_batch_without_repeated_timeout(self):
-        core = self.make_core('bad-b-probe')
-        with patch('app.core.video_variant.VideoVariantProcessor._probe_media', side_effect=TimeoutError('探测超时')) as probe:
-            for _ in range(2):
-                with self.assertRaisesRegex(ValueError, '探测超时'):
-                    core._probe_variant_input(str(self.b))
-        self.assertEqual(probe.call_count, 1)
 
     def test_native_blend_weights_match_expression_without_pixel_interpreter(self):
         for opacity in (.01, .03, .15):

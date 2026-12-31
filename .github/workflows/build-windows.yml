@@ -10,7 +10,7 @@ on:
       release_tag:
         description: "Release tag to upload the installer to"
         required: true
-        default: "v2.8.0"
+        default: "v2.9.0"
   push:
     tags:
       - "v*"
@@ -91,7 +91,7 @@ jobs:
       - name: Build renderer / main / preload
         working-directory: frontend
         run: |
-          node --test tests/runtime.test.cjs tests/updates.test.cjs
+          node --test tests/runtime.test.cjs tests/updates.test.cjs tests/windows-update.test.cjs tests/privacy.test.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build
 

@@ -9,7 +9,7 @@ class BgmTrack(BaseModel):
     volume: float = Field(default=30, ge=0, le=200)
     fade_in: float = Field(default=0, ge=0, le=3600)
     fade_out: float = Field(default=0, ge=0, le=3600)
-    short_behavior: Literal["loop", "stop"] = "loop"
+    short_behavior: Literal["loop", "stop", "shuffle"] = "loop"
     source_mode: Literal["start", "random"] = "start"
     overlap: float = Field(default=0.3, ge=0, le=1)
 
@@ -73,19 +73,8 @@ class VideoConfig(BaseModel):
     enable_gpu: bool = Field(default=True, description="自动选择可用硬件编码；不可用时继续使用CPU")
     concurrent_tasks: int = Field(default=3, ge=1, le=16, description="并发渲染数")
 
-    enable_variants: bool = Field(default=False, description="启用独立画面变换层，与混剪共用一次编码")
-    variant_strength: Literal["mild", "balanced", "strong"] = Field(default="balanced", description="变体强度")
-    variant_hook: bool = Field(default=True, description="变体作用于 Hook")
-    variant_body: bool = Field(default=True, description="变体作用于 Body")
-    variant_mirror: bool = Field(default=False, description="允许随机镜像")
-    variant_crop: bool = Field(default=True, description="微裁切，按强度最多裁去每方向两侧合计 2%")
-    variant_color: bool = Field(default=False, description="显式启用轻微色彩调整")
-    variant_frame_mix: bool = Field(default=False, description="旧配置兼容字段，V2 不再执行帧混合")
-    variant_blend_enabled: bool = Field(default=False, description="显式启用 B 画面混合，会增加解码与滤镜耗时")
-    variant_blend_path: str = ""
-    variant_blend_opacity: float = Field(default=0.03, ge=0.01, le=0.15)
-    variant_blend_eof: Literal["loop", "freeze", "error"] = "loop"
-    variant_protected_regions: List[dict] = Field(default_factory=list, max_length=64, description="基础画面归一化保护区域，含 x/y/width/height 及可选 start/end")
+    enable_variants: bool = Field(default=False, description="启用一刀不剪，与混剪共用一次编码")
+    variant_master_pct: int = Field(default=40, ge=0, le=100, description="一刀不剪总强度 (%)")
     variant_seed: Optional[int] = Field(default=None, ge=0, description="任务级随机种子")
     enable_random_cover: bool = Field(default=False, description="随机替换成片首帧")
     random_cover_mode: Literal["replace", "insert"] = Field(default="replace", description="随机封面首帧处理方式")

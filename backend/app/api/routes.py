@@ -58,6 +58,17 @@ def task_activity():
     return task_service.get_activity()
 
 
+@router.post('/runtime/update-lock')
+def update_lock(request: Request, locked: bool = True):
+    instance = os.environ.get('VIDEOMATRIX_INSTANCE')
+    if not instance or request.headers.get('X-VideoMatrix-Instance') != instance:
+        raise HTTPException(status_code=403, detail='更新请求不属于当前桌面实例')
+    try:
+        return task_service.set_update_lock(locked)
+    except TaskBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.get("/tasks/{task_id}", response_model=TaskStatus)
 def get_task(task_id: str):
     task = task_service.get_task(task_id)
@@ -177,6 +188,19 @@ def benchmark(config: VideoConfig):
 @router.post("/preflight")
 def preflight(config: VideoConfig):
     return task_service.preflight(config)
+
+
+@router.post("/variant-comparison", response_model=CreateTaskResponse)
+def start_variant_comparison(config: VideoConfig):
+    if os.environ.get('VIDEOMATRIX_VARIANT_COMPARE') != '1':
+        raise HTTPException(status_code=404, detail='当前版本未启用提速对照测试')
+    try:
+        task_id = task_service.start_variant_comparison(config)
+    except TaskBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return CreateTaskResponse(task_id=task_id, message='提速对照任务已启动')
 
 
 @router.post("/history/clear")

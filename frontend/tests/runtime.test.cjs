@@ -312,6 +312,28 @@ test('three-track settings normalize numeric values and disabled full track canc
   assert.equal(config.bgm_tracks.body.overlap, .3)
 })
 
+test('random short-music stitching survives settings migration and request normalization', () => {
+  global.localStorage = { getItem: () => null, setItem: () => {} }
+  const { useStore } = load('src/renderer/store.ts')
+  const { migrateBgmConfig } = load('src/renderer/bgmConfig.ts')
+  const { normalizeConfigForRequest } = load('src/renderer/api/client.ts')
+  const cfg = useStore.getState().config
+  assert.equal(cfg.bgm_tracks.body.short_behavior, 'shuffle')
+  for (const short_behavior of ['loop', 'stop']) {
+    const saved = { bgm_tracks: { body: { enabled: true, path: 'music', short_behavior } } }
+    assert.equal(migrateBgmConfig(saved).tracks.body.short_behavior, short_behavior)
+  }
+  const tracks = { ...cfg.bgm_tracks, body: { ...cfg.bgm_tracks.body,
+    path: ' body music ', enabled: true, short_behavior: 'shuffle' } }
+  const migrated = migrateBgmConfig({ bgm_tracks: tracks, duration_mode: 'clips' })
+  assert.equal(migrated.tracks.body.short_behavior, 'shuffle')
+  const normalized = normalizeConfigForRequest({ ...cfg, bgm_tracks: migrated.tracks, duration_mode: 'clips' })
+  assert.equal(normalized.bgm_tracks.body.path, 'body music')
+  assert.equal(normalized.bgm_tracks.body.short_behavior, 'shuffle')
+  assert.equal(normalized.bgm_tracks.full.short_behavior, 'loop')
+  assert.equal(normalized.bgm_tracks.hook.short_behavior, 'loop')
+})
+
 test('BGM removal restores clip mode while preserving manual and audio settings', () => {
   global.localStorage = { getItem: () => null, setItem: () => {} }
   const { useStore } = load('src/renderer/store.ts')
@@ -477,73 +499,36 @@ test('real store shows backend logs once, retains cursor after clear and capture
   assert.deepEqual(useStore.getState().logs, ['[加速降级] CPU'])
 })
 
-test('dedup V2 settings migrate, persist and survive master-toggle changes', () => {
-  let saved = JSON.stringify({ enable_variants: true, variant_strength: 'balanced', variant_hook: false,
-    variant_body: true, variant_frame_mix: true })
+test('variant settings start disabled and preserve strength across launches', () => {
+  let saved = JSON.stringify({ enable_variants: true, variant_strength: 'strong',
+    variant_frame_mix: true, variant_blend_path: 'old-video.mp4' })
   global.localStorage = {
     getItem: key => { assert.equal(key, 'vm-config'); return saved },
     setItem: (key, value) => { assert.equal(key, 'vm-config'); saved = value },
   }
   let { useStore } = load('src/renderer/store.ts')
-  let config = useStore.getState().config
-  assert.equal(config.variant_crop, true)
-  assert.equal(config.variant_color, false)
-  assert.equal(config.variant_mirror, false)
-  assert.equal(config.variant_frame_mix, false, 'legacy frame mix is migrated off')
-  assert.equal(config.variant_blend_enabled, false)
-  assert.equal(config.variant_blend_path, '')
-  assert.equal(config.variant_blend_opacity, .03)
-  assert.equal(config.variant_blend_eof, 'loop')
-
-  useStore.getState().setConfig({ variant_strength: 'strong', variant_hook: false, variant_body: false,
-    variant_crop: false, variant_color: true, variant_mirror: true, variant_blend_enabled: true,
-    variant_blend_path: 'C:\\video\\blend.mp4', variant_blend_opacity: .08, variant_blend_eof: 'freeze',
-    variant_frame_mix: true })
-  const selected = ({ variant_strength, variant_hook, variant_body, variant_crop, variant_color,
-    variant_mirror, variant_blend_enabled, variant_blend_path, variant_blend_opacity, variant_blend_eof }) => ({
-    variant_strength, variant_hook, variant_body, variant_crop, variant_color, variant_mirror,
-    variant_blend_enabled, variant_blend_path, variant_blend_opacity, variant_blend_eof,
-  })
-  const choices = selected(useStore.getState().config)
-  useStore.getState().setConfig({ enable_variants: false })
-  assert.deepEqual(selected(useStore.getState().config), choices, 'turning off the master switch preserves every selected option')
-  useStore.getState().setConfig({ enable_variants: true })
-  assert.deepEqual(selected(useStore.getState().config), choices)
-  assert.equal(useStore.getState().config.variant_frame_mix, false)
-  assert.deepEqual(selected(JSON.parse(saved)), choices, 'all V2 settings are persisted')
-
+  const config = useStore.getState().config
+  assert.equal(config.enable_variants, false)
+  assert.equal(config.variant_master_pct, 40)
+  assert.equal(config.variant_strength, undefined)
+  assert.equal(config.variant_blend_path, undefined)
+  useStore.getState().setConfig({ variant_master_pct: 0, enable_variants: true })
+  assert.equal(useStore.getState().config.enable_variants, true)
+  assert.equal(JSON.parse(saved).variant_master_pct, 0)
   ;({ useStore } = load('src/renderer/store.ts'))
-  assert.deepEqual(selected(useStore.getState().config), choices, 'saved V2 settings reload intact')
-  assert.equal(useStore.getState().config.variant_frame_mix, false)
+  assert.equal(useStore.getState().config.variant_master_pct, 0)
+  assert.equal(useStore.getState().config.enable_variants, false)
 })
 
-test('dedup V2 request normalization clamps values and drops inactive B-video paths', () => {
+test('variant request clamps strength and ignores obsolete overrides', () => {
   global.localStorage = { getItem: () => null, setItem: () => {} }
   const { useStore } = load('src/renderer/store.ts')
   const { normalizeConfigForRequest } = load('src/renderer/api/client.ts')
   const base = useStore.getState().config
-  const normalized = normalizeConfigForRequest({ ...base, enable_variants: true, variant_strength: 'strong',
-    variant_hook: false, variant_body: true, variant_crop: false, variant_color: true, variant_mirror: true,
-    variant_frame_mix: true, variant_blend_enabled: false, variant_blend_path: ' missing-invalid.mp4 ',
-    variant_blend_opacity: '0.08', variant_blend_eof: 'freeze' })
-  assert.equal(normalized.variant_strength, 'strong')
-  assert.equal(normalized.variant_hook, false)
-  assert.equal(normalized.variant_body, true)
-  assert.equal(normalized.variant_crop, false)
-  assert.equal(normalized.variant_color, true)
-  assert.equal(normalized.variant_mirror, true)
-  assert.equal(normalized.variant_frame_mix, false)
-  assert.equal(normalized.variant_blend_enabled, false)
-  assert.equal(normalized.variant_blend_path, '', 'an inactive stale path must not invalidate a request')
-  assert.equal(normalized.variant_blend_opacity, .08)
-  assert.equal(normalized.variant_blend_eof, 'freeze')
-
-  const enabled = normalizeConfigForRequest({ ...normalized, variant_blend_enabled: true,
-    variant_blend_path: ' C:\\video\\blend.mp4 ', variant_blend_opacity: 2 })
-  assert.equal(enabled.variant_blend_enabled, true)
-  assert.equal(enabled.variant_blend_path, 'C:\\video\\blend.mp4')
-  assert.equal(enabled.variant_blend_opacity, .15)
-  const inactive = normalizeConfigForRequest({ ...enabled, enable_variants: false })
-  assert.equal(inactive.variant_blend_enabled, false)
-  assert.equal(inactive.variant_blend_path, '')
+  const normalized = normalizeConfigForRequest({ ...base, variant_master_pct: 120, enable_variants: true,
+    variant_blend_enabled: true, variant_blend_path: 'missing.mp4', variant_frame_mix: true })
+  assert.equal(normalized.enable_variants, true)
+  assert.equal(normalized.variant_master_pct, 100)
+  assert.equal(normalized.variant_blend_path, undefined)
+  assert.equal(normalized.variant_frame_mix, undefined)
 })

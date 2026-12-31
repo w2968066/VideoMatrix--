@@ -1,5 +1,17 @@
 # 在线更新（2.8.0 起）
 
+## 后续开发：Windows 静默更新并重启（尚未发版）
+
+Windows 按钮改为“更新并重启”。确认后复核安装包及任务状态，通过当前桌面 instance 认证的后台更新锁阻止新建、续跑和压测抢跑；等本应用后台退出，再按官方 NSIS 标准参数 `--updated /S --force-run /D=<当前目录>` 交接。NSIS 静默覆盖并启动新版，不再走向导；首次安装仍是向导，系统提权提示不能绕过。Mac 保持 DMG 手动安装。
+
+继续使用已有签名 JSON、多源下载与校验；没有引入第二套下载器，也未完整接入 electron-updater。安装阶段复用与官方 NsisUpdater 相同的成熟 NSIS 更新契约。交接记录独立保存到 `update-install-status.json`，安装器启动失败时恢复后台；交接成功不等同于已安装，新版前后端健康启动后才确认完成。安装器已启动后不强行复活旧后台，不承诺自动回滚。
+
+通用选型、另一个项目的接入流程及完整验收要求见 [AUTO_UPDATE_HANDOFF.md](AUTO_UPDATE_HANDOFF.md)。新 Electron 项目优先完整 electron-updater 方案，并注意 6.x / 7.x API 差异。
+
+手动隔离安装测试：在 `frontend` 运行 `node tests/nsis-restart-e2e.cjs`。它只安装独立 appId/独立名称的临时测试应用，在工作区专用目录验证真实 NSIS 1.0.0 → 1.0.1 静默覆盖和自动启动，并卸载该测试应用；不关闭、覆盖或升级正式 VideoMatrix。它不等同于正式 VideoMatrix 全链路实装或 Mac 实机测试。
+
+下面为已发布 2.8.0 的使用方式。
+
 ## 使用方式
 
 - 顶部“在线更新”入口：检查新版、查看公告、下载或暂停、打开安装包目录、确认安装。

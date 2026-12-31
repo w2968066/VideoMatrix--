@@ -19,8 +19,9 @@ from .ffmpeg import (
 )
 from .timeline import apply_timeline_totals, body_segment_specs
 from .source_framing import source_crop_filter
-from .bgm_tracks import configured_tracks, prepare_track, track_filter, TRACK_LABELS
+from .bgm_tracks import configured_tracks, prepare_track, track_filter, shuffle_track_filter, TRACK_LABELS
 from .output_settings import resolve_output_config, validate_output_settings, parse_resolution
+from .render_utils import derive_variant_seed
 
 MEDIA_CACHE_VERSION = 2
 DURATION_EPSILON = 0.001
@@ -158,43 +159,6 @@ class VideoMatrixCore:
         self.current_process = None
         self.processes = set()
         self.core_lock = threading.Lock()
-        self._variant_probe_lock = threading.Lock()
-        self._variant_probe_cache = {}
-
-    def _probe_variant_input(self, path: str) -> dict:
-        """Only optional B inputs need an extra probe; share it across outputs."""
-        from .video_variant import VideoVariantProcessor
-        stat = os.stat(path)
-        key = (os.path.abspath(path), stat.st_mtime_ns, stat.st_size)
-        # Do not hold core_lock: the probe's process callback uses that lock.
-        while not self._variant_probe_lock.acquire(timeout=.1):
-            if not self.is_running:
-                raise InterruptedError('已停止')
-        try:
-            if not self.is_running:
-                raise InterruptedError('已停止')
-            if key not in self._variant_probe_cache:
-                if len(self._variant_probe_cache) >= 8:
-                    self._variant_probe_cache.clear()
-                try:
-                    info = VideoVariantProcessor._probe_media(
-                        path, lambda: not self.is_running, self._track_process)
-                    self._variant_probe_cache[key] = (info, None)
-                except InterruptedError:
-                    raise
-                except Exception as exc:
-                    if not self.is_running:
-                        raise InterruptedError('已停止') from exc
-                    # A corrupt/slow B asset must not be re-probed for every
-                    # output in a batch. A changed file gets a new cache key.
-                    self._variant_probe_cache[key] = (None, str(exc))
-            info, error = self._variant_probe_cache[key]
-            if error:
-                raise ValueError(error)
-            return info
-        finally:
-            self._variant_probe_lock.release()
-
     def _scan_files(self, dir_path: str, exts: tuple) -> List[str]:
         if not dir_path or not os.path.exists(dir_path):
             return []
@@ -542,6 +506,8 @@ class VideoMatrixCore:
             # after completion for Explorer/scanners to block on Windows.
             if workspace.get('path'):
                 shutil.rmtree(workspace['path'], ignore_errors=True)
+            if workspace.get('bgm_graph_path'):
+                shutil.rmtree(workspace['bgm_graph_path'], ignore_errors=True)
             if workspace.get('output') and not workspace.get('completed'):
                 try:
                     os.unlink(workspace['output'])
@@ -647,12 +613,23 @@ class VideoMatrixCore:
                         self.log(f'[{self.task_name}] 无 Body：跳过 Body BGM。')
                         continue
                     selected = bgm_clip if scope == 'full' else self.rng.choice(pool)
-                    track = prepare_track(scope, settings, selected, t_hook, t_total, cfg.get('duration_mode') == 'bgm', self.rng)
+                    try:
+                        track = prepare_track(scope, settings, selected, t_hook, t_total, cfg.get('duration_mode') == 'bgm', self.rng, pool=pool)
+                    except ValueError as exc:
+                        self.log(f'[{self.task_name}] {TRACK_LABELS[scope]}：{exc}')
+                        return (False, None, None) if return_result else False
                     if not track:
                         self.log(f"[{self.task_name}] {TRACK_LABELS[scope]} {os.path.basename(selected['file'])}：静音。")
                         continue
                     music_tracks.append(track)
+                    if track['segments']:
+                        count = len(track['segments'])
+                        files = len({segment['file'] for segment in track['segments']})
+                        self.log(f"[{self.task_name}] {TRACK_LABELS[scope]}：随机拼接补齐 {count} 段（{files} 个不同文件），视频 {track['offset']:.3f}–{track['offset'] + track['duration']:.3f}s。")
+                        continue
                     action = '循环补齐' if track['loop'] else '裁尾' if track['source_duration'] - track['start'] > track['interval'] + .001 else '播完停止' if track['duration'] < track['interval'] - .001 else '完整播放'
+                    if track['loop'] and settings.get('short_behavior') == 'shuffle':
+                        action = '只有一首可用音频，循环补齐'
                     self.log(f"[{self.task_name}] {TRACK_LABELS[scope]} {os.path.basename(track['file'])}：素材 {track['start']:.3f}s 起，视频 {track['offset']:.3f}–{track['offset'] + track['duration']:.3f}s，{action}" + ('；淡化时长已按比例缩短' if track['fade_adjusted'] else '') + '。')
 
         temp_srt_path_safe = None
@@ -683,9 +660,22 @@ class VideoMatrixCore:
         clips = [hook_clip] + list(body_clips)
         inputs = [c['file'] for c in clips] + ([bgm_clip['file']] if bgm_clip and not configured_tracks(cfg) else [])
         music_inputs = {}
+        music_jobs = []
         for track in music_tracks:
-            music_inputs[len(inputs)] = track
-            inputs.append(track['file'])
+            if track['segments']:
+                indices = {}
+                for segment in track['segments']:
+                    path = segment['file']
+                    if path not in indices:
+                        indices[path] = len(inputs)
+                        music_inputs[len(inputs)] = {'seek': 0.0}
+                        inputs.append(path)
+                music_jobs.append((track, indices))
+            else:
+                index = len(inputs)
+                music_inputs[index] = track
+                inputs.append(track['file'])
+                music_jobs.append((track, index))
 
         voice_idx = -1
         if has_voice:
@@ -749,7 +739,6 @@ class VideoMatrixCore:
         if cfg.get('enable_random_cover'):
             workspace['path'] = tempfile.mkdtemp(prefix='cover-', dir=self.temp_dir_path)
             from .video_cover import prepare_cover_frame
-            from .video_variant import derive_variant_seed
             cover_seed = derive_variant_seed(int(cfg.get('_cover_seed') or 0), self.task_name + ':cover', task_idx)
             # Mark attempts, including failures, so TaskService cannot restart a
             # costly full-video postprocess after the main encode has finished.
@@ -766,46 +755,6 @@ class VideoMatrixCore:
                 cfg.setdefault('_output_warnings', []).append(message)
                 self.log(f'    [{self.task_name}] {message}')
 
-        # The independent layer supplies normalization recipes, not a second
-        # full-video encode. It never changes source selection or audio filters.
-        baseline_inputs = list(cmd)
-        variant_segments = {}
-        blend = None
-        recipe = None
-        cfg.pop('_variant_applied', None)
-        cfg.pop('_variant_warnings', None)
-        if cfg.get('enable_variants') and cfg.get('_fuse_variants', True):
-            from .dedup_plan import build_recipe, normalize_filter, summary, VERSION
-            from .dedup_blend import prepare_blend
-            from .video_variant import derive_variant_seed
-            seed = derive_variant_seed(int(cfg.get('variant_seed') or 0), self.task_name, task_idx)
-            cfg['_variant_applied'] = {'version': VERSION, 'seed': seed, 'skipped': True}
-            try:
-                recipe = build_recipe(cfg, seed)
-                variant_segments = {part.index: normalize_filter(recipe, part) for part in recipe.segments}
-                cfg['_variant_applied'] = summary(recipe)
-                for message in recipe.warnings:
-                    self.log(f'    [{self.task_name}] 变换保护：{message}')
-                try:
-                    blend = prepare_blend(cfg, self._probe_variant_input)
-                except Exception as exc:
-                    if not self.is_running:
-                        return (False, None, None) if return_result else False
-                    cfg.setdefault('_variant_warnings', []).append(f'B 画面混合未完成：{exc}')
-                if blend:
-                    cmd.extend(blend.input_args())
-                    cfg['_variant_applied']['blend'] = {
-                        'opacity': blend.opacity, 'eof': blend.eof,
-                    }
-            except Exception as exc:
-                if not self.is_running:
-                    return (False, None, None) if return_result else False
-                variant_segments = {}
-                cfg.setdefault('_variant_warnings', []).append(f'变换配方无效，已跳过：{exc}')
-            for message in cfg.get('_variant_warnings', []):
-                self.log(f'    [{self.task_name}] {message}')
-
-        normalization_replacements = []
         filter_complex = ""
         for i, clip in enumerate(clips):
             start, dur, clip_has_audio = clip['start'] - seek_offsets[i], clip['duration'], clip.get('has_audio', False)
@@ -815,11 +764,7 @@ class VideoMatrixCore:
                 f"[{i}:v]trim=start={start}:duration={dur},setpts=PTS-STARTPTS,"
                 f"fps={fps_val},{framing}"
             )
-            original = f"{prefix}{base_normalization}[v{i}]; "
-            transformed = f"{prefix}{variant_segments.get(i, base_normalization)}[v{i}]; "
-            filter_complex += transformed
-            if transformed != original:
-                normalization_replacements.append((transformed, original))
+            filter_complex += f"{prefix}{base_normalization}[v{i}]; "
             if has_original_audio:
                 clip_volume = vol_hook_orig if i == 0 else vol_orig
                 if clip_has_audio:
@@ -842,11 +787,6 @@ class VideoMatrixCore:
             filter_complex += f"{concat_inputs}concat=n={n_clips}:v=1:a=0[vout_base]; "
 
         current_v = "[vout_base]"
-        blend_graph = ''
-        if blend:
-            blend_graph, current_v = blend.filters(len(inputs), current_v)
-            blend_graph += '; '
-            filter_complex += blend_graph
         if temp_srt_path_safe:
             subtitle_filter = build_subtitle_filter(
                 temp_srt_path_safe,
@@ -887,8 +827,9 @@ class VideoMatrixCore:
             current_v = "[v_wm]"
 
         bgm_idx = n_clips
-        for input_index, track in music_inputs.items():
-            filter_complex += track_filter(track, input_index)
+        for track, input_index in music_jobs:
+            filter_complex += (shuffle_track_filter(track, input_index) if track['segments']
+                               else track_filter(track, input_index))
         if vol_bgm > 0:
             bgm_offset = 0.0 if cfg.get('apply_bgm_to_hook', True) else t_hook
             bgm_delay = f",adelay={int(round(bgm_offset * 1000))}|{int(round(bgm_offset * 1000))}" if bgm_offset > 0 else ""
@@ -970,101 +911,95 @@ class VideoMatrixCore:
             audio_map = "[aout_final]"
 
         filter_complex = filter_complex.strip('; ')
-        out_stem = f"{self.task_name}_{datetime.now().strftime('%Y%m%d%H%M%S')}_{task_idx:03d}"
+        out_stem = cfg.get('_comparison_output_stem') or f"{self.task_name}_{datetime.now().strftime('%Y%m%d%H%M%S')}_{task_idx:03d}"
         out_path = self._reserve_output(cfg['out_dir'], out_stem)
         workspace['output'] = out_path
 
         base_graph, base_v, base_audio = filter_complex, current_v, audio_map
-        frame_duration = 0.
-        cover_input_args = []
-        if cover_path:
-            from fractions import Fraction
-            frame_duration = 1 / float(Fraction(fps_val)) if cover_summary['mode'] == 'insert' else 0.
-            cover_index = len(inputs) + (1 if blend else 0)
-            cover_input_args = ['-framerate', fps_val, '-i', cover_path]
-            cmd.extend(cover_input_args)
-            # The image input contains one frame, so overlay never buffers a
-            # later main-video frame. tpad adds exactly one frame for insert.
-            pad = ',tpad=start_mode=clone:start=1' if frame_duration else ''
-            filter_complex += (
-                f';{current_v}fps={fps_val}{pad}[cover_base];'
-                f'[{cover_index}:v]setpts=PTS-STARTPTS,setsar=1[cover_frame];'
-                '[cover_base][cover_frame]overlay=0:0:eof_action=pass:repeatlast=0:shortest=0[v_cover]'
-            )
-            current_v = '[v_cover]'
-            if audio_map and frame_duration:
-                # The main mix is 44100 Hz. Sample-based delay keeps rational
-                # frame rates accurate and prepends silence without another mux.
-                samples = round(frame_duration * 44100)
-                filter_complex += f';{audio_map}adelay={samples}S:all=1[a_cover]'
-                audio_map = '[a_cover]'
-
-        output_args = []
-        if audio_map:
-            output_args.extend(['-map', audio_map, '-c:a', 'aac'])
-        output_args.extend(['-r', fps_val, '-b:v', cfg['bitrate'], '-t',
-                            f'{t_total + frame_duration:.12f}' if frame_duration else f'{t_total:.3f}'])
-        cmd.extend(['-filter_complex', filter_complex, '-map', current_v, *output_args])
+        cfg.pop('_variant_applied', None)
+        cfg.pop('_variant_warnings', None)
+        transformed = None
+        if cfg.get('enable_variants'):
+            from .yidaobujian import VERSION, compose
+            seed = derive_variant_seed(int(cfg.get('variant_seed') or 0), self.task_name, task_idx)
+            cfg['_variant_applied'] = {'version': VERSION, 'seed': seed, 'skipped': True}
+            try:
+                graph, video, audio, params = compose(cfg, seed, base_v, base_audio)
+                transformed = (f'{base_graph};{graph}', video, audio, params)
+            except (ValueError, TypeError, ZeroDivisionError, OverflowError) as exc:
+                message = f'去重变换参数无效，已回退基础混剪：{exc}'
+                cfg.setdefault('_variant_warnings', []).append(message)
+                self.log(f'    [{self.task_name}] {message}')
 
         if cfg.get('_output_settings'):
-            # Also share one session when the core is used without TaskService.
-            # Probes use the configured upper budget, not each sampled output.
             from .hardware import session_for
             cfg['_hardware_session'] = session_for(self.config, self.log)
 
-        success, error = render_video(
-            cmd, cfg.get('enable_gpu', True), out_path, self.temp_dir_path,
-            config=cfg, log=self.log, is_cancelled=lambda: not self.is_running,
-            on_process=self._track_process,
-        )
-        if not success and self.is_running and (normalization_replacements or blend):
-            # One retry with the SAME selected clips, timeline, music, subtitles,
-            # and output path. Never re-enter render_single_video/re-randomize.
+        def encode(use_variant, use_cover):
+            from fractions import Fraction
+
+            graph, video, audio, params = transformed if use_variant else (base_graph, base_v, base_audio, None)
+            command = list(cmd)
+            output_fps = str(params['target_fps']) if params is not None else fps_val
+            duration = params['out_dur'] if params is not None else t_total
+            frame_duration = 0.0
+            if use_cover:
+                insert = cover_summary['mode'] == 'insert'
+                frame_duration = 1 / float(Fraction(output_fps)) if insert else 0.0
+                command.extend(['-framerate', output_fps, '-i', cover_path])
+                pad = ',tpad=start_mode=clone:start=1' if insert else ''
+                graph += (
+                    f';{video}fps={output_fps}{pad}[cover_base];'
+                    f'[{len(inputs)}:v]setpts=PTS-STARTPTS,setsar=1[cover_frame];'
+                    '[cover_base][cover_frame]overlay=0:0:eof_action=pass:repeatlast=0:shortest=0[v_cover]'
+                )
+                video = '[v_cover]'
+                if audio and insert:
+                    samples = round(frame_duration * 44100)
+                    graph += f';{audio}adelay={samples}S:all=1[a_cover]'
+                    audio = '[a_cover]'
+            if any(track['segments'] for track in music_tracks):
+                # Long shuffle timelines can exceed Windows' command line limit.
+                # Only the graph is written as a script; encoding remains single pass.
+                if 'bgm_graph_path' not in workspace:
+                    workspace['bgm_graph_path'] = tempfile.mkdtemp(prefix='bgm-graph-', dir=self.temp_dir_path)
+                graph_path = os.path.join(workspace['bgm_graph_path'], 'filter.txt')
+                with open(graph_path, 'w', encoding='utf-8', newline='\n') as graph_file:
+                    graph_file.write(graph)
+                command.extend(['-filter_complex_script', graph_path, '-map', video])
+            else:
+                command.extend(['-filter_complex', graph, '-map', video])
+            if audio:
+                command.extend(['-map', audio, '-c:a', 'aac'])
+                if params is not None and cfg.get('duration_mode') != 'bgm':
+                    command.extend(['-b:a', f"{params['audio_bitrate']}k"])
+            command.extend(['-r', output_fps, '-b:v', cfg['bitrate'], '-t',
+                            f'{duration + frame_duration:.12f}' if frame_duration else f'{duration:.3f}'])
+            if params is not None:
+                command.extend(['-map_metadata', '-1', '-metadata', f"creation_time={params['creation_time']}"])
+            return render_video(
+                command, cfg.get('enable_gpu', True), out_path, self.temp_dir_path,
+                config={**cfg, '_yidaobujian_encoding': params} if params is not None else cfg,
+                log=self.log, is_cancelled=lambda: not self.is_running, on_process=self._track_process,
+            )
+
+        success, error = encode(transformed is not None, bool(cover_path))
+        if transformed and success:
+            cfg['_variant_applied']['skipped'] = False
+        elif transformed and self.is_running:
+            # Reuse the exact same sources and timeline if the effect fails.
             from .hardware import short_error
             message = f'去重变换失败，已回退基础混剪：{short_error(error)}'
-            self.log(f'    [{self.task_name}] {message}')
             cfg.setdefault('_variant_warnings', []).append(message)
-            cfg['_variant_applied'] = {'version': VERSION, 'seed': seed, 'skipped': True}
-            baseline_graph = filter_complex
-            for transformed, original in normalization_replacements:
-                baseline_graph = baseline_graph.replace(transformed.rstrip('; '), original.rstrip('; '), 1)
-            if blend_graph:
-                baseline_graph = baseline_graph.replace(blend_graph.rstrip('; '), '', 1)
-                baseline_graph = baseline_graph.replace('[dedup_blended]', '[vout_base]')
-                if cover_path:
-                    baseline_graph = baseline_graph.replace(f'[{cover_index}:v]', f'[{len(inputs)}:v]')
-                baseline_graph = re.sub(r';\s*;', ';', baseline_graph).strip('; ')
-            baseline_v = current_v.replace('[dedup_blended]', '[vout_base]')
-            baseline_cmd = baseline_inputs + cover_input_args + ['-filter_complex', baseline_graph, '-map', baseline_v, *output_args]
-            success, error = render_video(
-                baseline_cmd, cfg.get('enable_gpu', True), out_path, self.temp_dir_path,
-                config=cfg, log=self.log, is_cancelled=lambda: not self.is_running,
-                on_process=self._track_process,
-            )
+            self.log(f'    [{self.task_name}] {message}')
+            success, error = encode(False, bool(cover_path))
         if not success and self.is_running and cover_path:
             from .hardware import short_error
             message = f'随机封面编码未完成，已回退基础混剪：{short_error(error)}'
             cfg.setdefault('_output_warnings', []).append(message)
             cfg['_cover_applied'] = {'seed': cover_summary['seed'], 'skipped': True}
             self.log(f'    [{self.task_name}] {message}')
-            if normalization_replacements or blend:
-                # The preceding variant fallback already removed dedup filters.
-                for transformed, original in normalization_replacements:
-                    base_graph = base_graph.replace(transformed.rstrip('; '), original.rstrip('; '), 1)
-                if blend_graph:
-                    base_graph = base_graph.replace(blend_graph.rstrip('; '), '', 1).replace('[dedup_blended]', '[vout_base]')
-                    base_v = base_v.replace('[dedup_blended]', '[vout_base]')
-                    base_graph = re.sub(r';\s*;', ';', base_graph).strip('; ')
-            plain_args = []
-            if base_audio:
-                plain_args.extend(['-map', base_audio, '-c:a', 'aac'])
-            plain_args.extend(['-r', fps_val, '-b:v', cfg['bitrate'], '-t', f'{t_total:.3f}'])
-            success, error = render_video(
-                baseline_inputs + ['-filter_complex', base_graph, '-map', base_v, *plain_args],
-                cfg.get('enable_gpu', True), out_path, self.temp_dir_path,
-                config=cfg, log=self.log, is_cancelled=lambda: not self.is_running,
-                on_process=self._track_process,
-            )
+            success, error = encode(False, False)
         if not success and self.is_running:
             from .hardware import short_error
             self.log(f"    [{self.task_name}] 视频 {task_idx:03d} 失败：{short_error(error)}")

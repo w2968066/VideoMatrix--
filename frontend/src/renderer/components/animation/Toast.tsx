@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react'
 import { useStore } from '../../store'
+import { privateText, usePrivacy } from '../../privacy'
 
 export interface ToastItem {
   id: string
@@ -26,6 +27,7 @@ const ToastItemComponent: React.FC<{
   toast: ToastItem
   onRemove: (id: string) => void
 }> = ({ toast, onRemove }) => {
+  const privacy = usePrivacy(state => state.enabled)
   const [exiting, setExiting] = React.useState(false)
 
   // Keep latest onRemove in a ref so the auto-dismiss timer can stay on a
@@ -61,7 +63,7 @@ const ToastItemComponent: React.FC<{
       }}
     >
       <span className={`w-1.5 h-1.5 ${dot}`} />
-      <span className="text-[12px] text-foreground/90">{toast.message}</span>
+      <span className="text-[12px] text-foreground/90">{privateText(toast.message, privacy, '提示内容已隐藏')}</span>
     </div>
   )
 }

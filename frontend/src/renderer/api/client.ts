@@ -62,7 +62,7 @@ export interface BgmTrack {
   volume: string | number
   fade_in: string | number
   fade_out: string | number
-  short_behavior: 'loop' | 'stop'
+  short_behavior: 'loop' | 'stop' | 'shuffle'
   source_mode: 'start' | 'random'
   overlap: string | number
 }
@@ -116,18 +116,8 @@ export interface VideoConfig {
   enable_gpu: boolean
   concurrent_tasks?: string | number
   enable_variants: boolean
-  variant_strength: 'mild' | 'balanced' | 'strong'
-  variant_hook: boolean
-  variant_body: boolean
-  variant_crop: boolean
-  variant_color: boolean
-  variant_mirror: boolean
-  variant_frame_mix: boolean
+  variant_master_pct: number
   variant_seed?: number | null
-  variant_blend_enabled: boolean
-  variant_blend_path: string
-  variant_blend_opacity: string | number
-  variant_blend_eof: 'loop' | 'freeze' | 'error'
   enable_random_cover: boolean
   random_cover_mode: 'replace' | 'insert'
 }
@@ -143,6 +133,18 @@ function numberIfValid(value: unknown) {
   if (typeof value !== 'string' || !value.trim()) return value
   const parsed = Number(value)
   return Number.isFinite(parsed) ? parsed : value
+}
+
+export function normalizeVariantConfig(config: Partial<VideoConfig>): void {
+  const pastControls = ['variant_strength', 'variant_hook', 'variant_body', 'variant_crop',
+    'variant_color', 'variant_mirror', 'variant_frame_mix', 'variant_blend_enabled',
+    'variant_blend_path', 'variant_blend_opacity', 'variant_blend_eof', 'variant_protected_regions']
+  for (const key of pastControls) delete (config as Record<string, unknown>)[key]
+  const strength = numberIfValid(config.variant_master_pct)
+  config.enable_variants = Boolean(config.enable_variants)
+  config.variant_master_pct = typeof strength === 'number' && Number.isFinite(strength)
+    ? Math.max(0, Math.min(100, Math.round(strength)))
+    : 40
 }
 
 export function getRandomResolutionOptions(resolution: string, minimum: string | number, maximum: string | number) {
@@ -239,22 +241,7 @@ export function normalizeConfigForRequest(config: VideoConfig): VideoConfig {
     normalized.hook_r = 1
   }
   normalized.random_cover_mode = config.random_cover_mode === 'insert' ? 'insert' : 'replace'
-  normalized.variant_strength = ['mild', 'balanced', 'strong'].includes(config.variant_strength) ? config.variant_strength : 'balanced'
-  normalized.variant_hook = Boolean(config.variant_hook)
-  normalized.variant_body = Boolean(config.variant_body)
-  normalized.variant_crop = config.variant_crop !== false
-  normalized.variant_color = Boolean(config.variant_color)
-  normalized.variant_mirror = Boolean(config.variant_mirror)
-  // Frame mixing belongs to the legacy transformer and is intentionally disabled in V2.
-  normalized.variant_frame_mix = false
-  normalized.variant_blend_enabled = Boolean(config.enable_variants && config.variant_blend_enabled)
-  // Ignore stale paths when the optional blend is off so they cannot invalidate a task.
-  normalized.variant_blend_path = normalized.variant_blend_enabled ? String(config.variant_blend_path || '').trim() : ''
-  const blendOpacity = config.variant_blend_opacity == null ? Number.NaN : Number(config.variant_blend_opacity)
-  normalized.variant_blend_opacity = Number.isFinite(blendOpacity)
-    ? Math.max(0.01, Math.min(0.15, blendOpacity))
-    : 0.03
-  normalized.variant_blend_eof = ['loop', 'freeze', 'error'].includes(config.variant_blend_eof) ? config.variant_blend_eof : 'loop'
+  normalizeVariantConfig(normalized)
   if (config.bgm_tracks) {
     normalized.bgm_tracks = Object.fromEntries(Object.entries(config.bgm_tracks).map(([scope, track]) => {
       const inactive = !track.enabled || !track.path.trim()
@@ -353,6 +340,12 @@ export const api = {
 
   benchmark: (config: VideoConfig) =>
     request<any>('/benchmark', {
+      method: 'POST',
+      body: JSON.stringify(normalizeConfigForRequest(config)),
+    }),
+
+  startVariantComparison: (config: VideoConfig) =>
+    request<{ task_id: string }>('/variant-comparison', {
       method: 'POST',
       body: JSON.stringify(normalizeConfigForRequest(config)),
     }),

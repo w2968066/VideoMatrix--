@@ -55,6 +55,75 @@ class UpdateActivityTests(unittest.TestCase):
         with patch.object(routes, 'task_service', self.service):
             self.assertEqual(routes.task_activity(), {'busy': False, 'resumable': 0})
 
+    def test_update_reservation_blocks_new_work_and_can_be_released(self):
+        from app.models.schemas import VideoConfig
+        from app.services.task_service import TaskBusyError
+        config = VideoConfig(hook_dir='test', base_out_dir='test-output')
+        self.assertTrue(self.service.set_update_lock(True)['locked'])
+        with self.assertRaises(TaskBusyError):
+            self.service.create_task(config)
+        with self.assertRaises(TaskBusyError):
+            self.service.resume_task('any')
+        with self.assertRaises(TaskBusyError):
+            self.service.get_benchmark(config)
+        self.assertEqual(self.service.tasks, {})
+        self.assertFalse(self.service.set_update_lock(False)['locked'])
+        self.assertFalse(self.service.resume_task('any'))
+
+    def test_update_reservation_cannot_interrupt_pending_or_cleanup(self):
+        from app.services.task_service import TaskBusyError
+        self.task('pending')
+        with self.assertRaises(TaskBusyError):
+            self.service.set_update_lock(True)
+        self.assertFalse(self.service._update_locked)
+        self.service.tasks['a'].status = 'stopped'
+        self.service._production_runs['a'] = _ProductionRun({}, active=True)
+        with self.assertRaises(TaskBusyError):
+            self.service.set_update_lock(True)
+        self.assertFalse(self.service._update_locked)
+
+    def test_update_lock_route_requires_the_owning_desktop_instance(self):
+        from fastapi import HTTPException
+        from starlette.requests import Request
+        from app.api import routes
+        with patch.dict('os.environ', {'VIDEOMATRIX_INSTANCE': 'owned-instance'}), patch.object(routes, 'task_service', self.service):
+            invalid = Request({'type': 'http', 'headers': [(b'x-videomatrix-instance', b'other')]})
+            with self.assertRaises(HTTPException) as result:
+                routes.update_lock(invalid)
+            self.assertEqual(result.exception.status_code, 403)
+            self.assertFalse(self.service._update_locked)
+            valid = Request({'type': 'http', 'headers': [(b'x-videomatrix-instance', b'owned-instance')]})
+            self.assertTrue(routes.update_lock(valid)['locked'])
+            self.assertFalse(routes.update_lock(valid, locked=False)['locked'])
+
+    def test_task_creation_and_update_reservation_are_mutually_exclusive(self):
+        import concurrent.futures
+        import threading
+        from app.models.schemas import VideoConfig
+        from app.services.task_service import TaskBusyError
+        config = VideoConfig(hook_dir='test', base_out_dir='test-output')
+        for _ in range(12):
+            service = TaskService(self.service.shared_cache)
+            barrier = threading.Barrier(2)
+            def reserve():
+                barrier.wait()
+                try:
+                    service.set_update_lock(True)
+                    return True
+                except TaskBusyError:
+                    return False
+            def create():
+                barrier.wait()
+                try:
+                    service.create_task(config)
+                    return True
+                except TaskBusyError:
+                    return False
+            with patch.object(service, '_start_production_run'), concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                reservation = executor.submit(reserve)
+                creation = executor.submit(create)
+                self.assertNotEqual(reservation.result(timeout=3), creation.result(timeout=3))
+
 
 if __name__ == '__main__':
     unittest.main()

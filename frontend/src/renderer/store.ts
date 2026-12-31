@@ -1,8 +1,8 @@
 import { create } from 'zustand'
-import { TaskStatus, VideoConfig } from './api/client'
+import { TaskStatus, VideoConfig, normalizeVariantConfig } from './api/client'
 import { ToastItem } from './components/animation/Toast'
 import { collectTaskLogs } from './taskLogs'
-import { defaultBgmTrack, migrateBgmConfig } from './bgmConfig'
+import { defaultBodyBgmTrack, defaultBgmTrack, migrateBgmConfig } from './bgmConfig'
 
 type Page = 'dashboard' | 'sources' | 'mix' | 'queue' | 'output'
 
@@ -46,7 +46,7 @@ const defaultConfig: VideoConfig = {
   hook_zoom_percent: 100,
   body_zoom_percent: 100,
   bgm_dir: '',
-  bgm_tracks: { full: defaultBgmTrack(), hook: defaultBgmTrack(false), body: defaultBgmTrack(false) },
+  bgm_tracks: { full: defaultBgmTrack(), hook: defaultBgmTrack(false), body: defaultBodyBgmTrack() },
   finished_hook: false,
   duration_mode: 'clips',
   voice_dir: '',
@@ -85,18 +85,8 @@ const defaultConfig: VideoConfig = {
   enable_gpu: true,
   concurrent_tasks: 3,
   enable_variants: false,
-  variant_strength: 'balanced',
-  variant_hook: true,
-  variant_body: true,
-  variant_crop: true,
-  variant_color: false,
-  variant_mirror: false,
-  variant_frame_mix: false,
+  variant_master_pct: 40,
   variant_seed: null,
-  variant_blend_enabled: false,
-  variant_blend_path: '',
-  variant_blend_opacity: 0.03,
-  variant_blend_eof: 'loop',
   enable_random_cover: false,
   random_cover_mode: 'replace',
 }
@@ -110,6 +100,7 @@ function loadSavedConfig(): VideoConfig {
     const config: VideoConfig = {
       ...defaultConfig,
       ...saved,
+      enable_variants: defaultConfig.enable_variants,
       bgm_tracks: migration.tracks,
       bgm_dir: migration.tracks.full.enabled ? migration.tracks.full.path : '',
       duration_mode: migration.durationMode,
@@ -130,31 +121,14 @@ function loadSavedConfig(): VideoConfig {
       random_bitrate_min: saved.random_bitrate_min ?? defaultConfig.random_bitrate_min,
       random_bitrate_max: saved.random_bitrate_max ?? defaultConfig.random_bitrate_max,
       vol_hook_orig: saved.vol_hook_orig ?? saved.vol_orig ?? defaultConfig.vol_hook_orig,
-      variant_strength: ['mild', 'balanced', 'strong'].includes(saved.variant_strength) ? saved.variant_strength : defaultConfig.variant_strength,
-      variant_hook: saved.variant_hook !== false,
-      variant_body: saved.variant_body !== false,
-      variant_crop: saved.variant_crop !== false,
-      variant_color: Boolean(saved.variant_color),
-      variant_mirror: Boolean(saved.variant_mirror),
-      // V2 no longer uses the legacy high-cost frame mixing option.
-      variant_frame_mix: false,
-      variant_blend_enabled: Boolean(saved.variant_blend_enabled),
-      variant_blend_path: typeof saved.variant_blend_path === 'string' ? saved.variant_blend_path : '',
-      variant_blend_opacity: normalizeVariantBlendOpacity(saved.variant_blend_opacity),
-      variant_blend_eof: ['loop', 'freeze', 'error'].includes(saved.variant_blend_eof) ? saved.variant_blend_eof : 'loop',
     }
+    normalizeVariantConfig(config)
     localStorage.setItem('vm-config', JSON.stringify(config))
     if (!saved.bgm_tracks && migration.notice) localStorage.setItem('vm-bgm-migration-notice', migration.notice)
     return config
   } catch {
     return { ...defaultConfig }
   }
-}
-
-function normalizeVariantBlendOpacity(value: unknown): number {
-  if (value == null || value === '') return 0.03
-  const parsed = Number(value)
-  return Number.isFinite(parsed) ? Math.max(0.01, Math.min(0.15, parsed)) : 0.03
 }
 
 function normalizeSourceZoom(value: unknown): number {
@@ -172,8 +146,7 @@ export const useStore = create<AppState>((set) => ({
   setConfig: (partial) =>
     set((state) => {
       const config = { ...state.config, ...partial }
-      // Keep the removed legacy frame-mixing switch disabled in saved state.
-      config.variant_frame_mix = false
+      normalizeVariantConfig(config)
       if (config.bgm_tracks) {
         // Keep legacy display/probing fields mirrored from the full track.
         // Never infer a music scope from the finished-Hook preset.

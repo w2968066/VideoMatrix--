@@ -15,7 +15,7 @@ from app.core.output_settings import (
 )
 from app.core.video_cover import RandomCoverProcessor
 from app.core.video_matrix import SharedMediaCache, VideoMatrixCore
-from app.core.video_variant import VideoVariantProcessor
+from app.core.video_cover import run_process as run_cover_process
 from app.models.schemas import VideoConfig
 from app.services.task_service import TaskService
 
@@ -226,20 +226,20 @@ class RandomOutputProductionTests(unittest.TestCase):
         self.assert_sources_unchanged()
         return path, commands, configs
 
-    def assert_resolved_output(self, path, core, commands, index=1):
+    def assert_resolved_output(self, path, core, commands, index=1, fixed_timeline=True):
         config = core.output_configs[index]
         width, height = parse_resolution(config['resolution'])
         self.assertIn((width, height), resolution_candidates('256*192', 128, 192))
         self.assertTrue(400 <= int(config['bitrate'][:-1]) <= 600)
         video = video_stream(path)
         self.assertEqual((video['width'], video['height']), (width, height))
-        self.assertEqual(int(video['nb_frames']), 48)
-        self.assertAlmostEqual(float(video['duration']), 2., places=3)
+        if fixed_timeline:
+            self.assertEqual(int(video['nb_frames']), 48)
+            self.assertAlmostEqual(float(video['duration']), 2., places=3)
         for command in commands:
             self.assertEqual(command[command.index('-b:v') + 1], config['bitrate'])
             graph = command[command.index('-filter_complex') + 1]
-            self.assertEqual(graph.count(f'fps=24,scale={width}:{height}:'),
-                             4 if 'blend=' in graph else 3)
+            self.assertEqual(graph.count(f'fps=24,scale={width}:{height}:'), 3)
         self.assertEqual((core.config['resolution'], core.config['bitrate']), ('256*192', '400k'))
         return config
 
@@ -251,7 +251,7 @@ class RandomOutputProductionTests(unittest.TestCase):
         self.assertNotIn('_output_settings', manual.output_configs[1])
         random_core = self.make_core('off-random', variant_blend_enabled=True,
                                      variant_blend_path='missing')
-        with patch('app.core.dedup_plan.build_recipe', side_effect=AssertionError('must bypass')):
+        with patch('app.core.yidaobujian.compose', side_effect=AssertionError('must bypass')):
             output, commands, _ = self.render(random_core)
         self.assertEqual(len(commands), 1)
         self.assertNotIn('_variant_applied', random_core.output_configs[1])
@@ -260,30 +260,27 @@ class RandomOutputProductionTests(unittest.TestCase):
         for key in ('duration', 'nb_frames', 'avg_frame_rate'):
             self.assertEqual(video_stream(output)[key], video_stream(baseline)[key])
 
-    def test_fused_dedup_and_b_blend_share_size_bitrate_and_single_encode(self):
-        baseline, _, _ = self.render(self.make_core('blend-baseline'))
-        core = self.make_core('blend-random', enable_variants=True, variant_color=True,
-                              variant_blend_enabled=True, variant_blend_path=str(self.blend))
+    def test_fused_variant_uses_sampled_size_and_bitrate_in_one_encode(self):
+        core = self.make_core('variant-random', enable_variants=True)
         output, commands, configs = self.render(core)
         self.assertEqual(len(commands), 1)
-        self.assertEqual(commands[0].count('-i'), 7)
-        self.assertIn('blend=', commands[0][commands[0].index('-filter_complex') + 1])
-        self.assert_resolved_output(output, core, commands)
+        self.assertEqual(commands[0].count('-i'), 6)
+        self.assertIn('[yidao_v]', commands[0][commands[0].index('-filter_complex') + 1])
+        self.assert_resolved_output(output, core, commands, fixed_timeline=False)
         self.assertEqual(configs[0]['_output_settings'], core.output_configs[1]['_output_settings'])
-        self.assertEqual(audio_hash(output), audio_hash(baseline))
+        self.assertFalse(core.output_configs[1]['_variant_applied']['skipped'])
 
     def test_dedup_fallback_reuses_sampled_settings_and_clip_inputs(self):
         baseline, _, _ = self.render(self.make_core('fallback-baseline'))
-        core = self.make_core('fallback-random', enable_variants=True, variant_color=True,
-                              variant_blend_enabled=True, variant_blend_path=str(self.blend))
+        core = self.make_core('fallback-random', enable_variants=True)
         output, commands, configs = self.render(core, fail_first=True)
         self.assertEqual(len(commands), 2)
         self.assert_resolved_output(output, core, commands)
         self.assertEqual(configs[0]['_output_settings'], configs[1]['_output_settings'])
-        # The final input in the first command is B; all original clip inputs remain identical.
+        # The same material is reused when the variant falls back.
         initial_inputs = commands[0][:commands[0].index('-filter_complex')]
         fallback_inputs = commands[1][:commands[1].index('-filter_complex')]
-        self.assertEqual(initial_inputs[:len(fallback_inputs)], fallback_inputs)
+        self.assertEqual(initial_inputs, fallback_inputs)
         self.assertTrue(core.output_configs[1]['_variant_applied']['skipped'])
         self.assertEqual(audio_hash(output), audio_hash(baseline))
 
@@ -320,8 +317,8 @@ class RandomOutputProductionTests(unittest.TestCase):
                     encoding_commands.append(command[:])
                     return original_run(command, *args, **kwargs)
 
-                original_run = VideoVariantProcessor._run
-                with patch.object(VideoVariantProcessor, '_run', side_effect=capture):
+                original_run = run_cover_process
+                with patch('app.core.video_cover.run_process', side_effect=capture):
                     ok, error, summary = RandomCoverProcessor().process(
                         path, {**config, 'random_cover_mode': mode}, 23)
                 self.assertTrue(ok, error)

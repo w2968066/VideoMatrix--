@@ -26,6 +26,7 @@ FONT_ASSET_DIR = BACKEND_DIR / 'assets' / 'fonts'
 FONT_FILE = FONT_ASSET_DIR / 'files' / 'SourceHanSansSC-Regular.otf'
 FONT_LICENSE = FONT_ASSET_DIR / 'SourceHanSans-LICENSE.txt'
 FONT_README = FONT_ASSET_DIR / 'README.md'
+YIDAOBUJIAN_LICENSE = BACKEND_DIR / 'assets' / 'Yidaobujian-LICENSE.txt'
 
 # Collect ffmpeg / ffprobe regardless of which platform we are building on.
 # Each entry is (source_path_on_disk, target_subdir_inside_bundle).
@@ -35,7 +36,7 @@ for name in ('ffmpeg', 'ffmpeg.exe', 'ffprobe', 'ffprobe.exe'):
     if candidate.exists():
         binaries.append((str(candidate), '.'))
 
-datas = []
+datas = [(str(YIDAOBUJIAN_LICENSE), 'licenses/yidaobujian')]
 if FONT_FILE.exists():
     datas.append((str(FONT_FILE), 'fonts'))
 for notice in (FONT_LICENSE, FONT_README):
@@ -68,9 +69,7 @@ hiddenimports = [
     'app.core.source_framing',
     'app.core.framing_preview',
     'app.core.output_settings',
-    'app.core.video_variant',
-    'app.core.dedup_plan',
-    'app.core.dedup_blend',
+    'app.core.yidaobujian',
     'app.core.timeline',
     'app.core.video_cover',
     'app.services.task_service',

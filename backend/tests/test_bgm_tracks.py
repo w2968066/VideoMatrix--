@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.core.bgm_tracks import prepare_track
+from app.core.bgm_tracks import prepare_track, plan_shuffle_segments, SAMPLE_RATE
 from app.core.ffmpeg import FFMPEG, probe_media
 from app.core.video_matrix import SharedMediaCache, VideoMatrixCore
 from app.models.schemas import VideoConfig
@@ -40,6 +40,77 @@ class ThreeTrackMusicTests(unittest.TestCase):
         self.assertEqual(master['start'], 0)
         self.assertEqual(master['duration'], .2)
         self.assertIsNone(prepare_track('body', settings, clip, 3, 3, False, random.Random(0)))
+
+    def test_shuffle_rounds_sample_count_one_file_and_master(self):
+        pool = [dict(file=f'{i}.wav', duration=5 + i % 2) for i in range(10)]
+        settings = dict(volume=30, fade_in=.1, fade_out=.1, short_behavior='shuffle', source_mode='start')
+        result = prepare_track('body', settings, pool[0], 3, 133.013, False, random.Random(42), pool=pool)
+        sequence = result['segments']
+        self.assertEqual(len({s['file'] for s in sequence[:10]}), 10)
+        self.assertEqual(len({s['file'] for s in sequence[10:20]}), 10)
+        self.assertTrue(all(a['file'] != b['file'] for a, b in zip(sequence, sequence[1:])))
+        self.assertEqual(sum(s['samples'] - s['crossfade'] for s in sequence), round(130.013 * SAMPLE_RATE))
+        self.assertEqual(sequence, plan_shuffle_segments(pool, pool[0], 130.013, random.Random(42)))
+        self.assertNotEqual(sequence, plan_shuffle_segments(pool, pool[0], 130.013, random.Random(43)))
+        single = prepare_track('body', settings, pool[0], 3, 133, False, random.Random(42), pool=pool[:1])
+        self.assertTrue(single['loop'])
+        self.assertEqual(single['segments'], [])
+        master = prepare_track('full', settings, pool[0], 3, 133, True, random.Random(42), pool=pool)
+        self.assertFalse(master['loop'])
+        self.assertEqual(master['duration'], 5)
+        self.assertEqual(master['segments'], [])
+        long_source = dict(file='long.wav', duration=200)
+        long = prepare_track('body', settings, long_source, 3, 133, False, random.Random(42), pool=pool+[long_source])
+        self.assertEqual(long['duration'], 130)
+        self.assertEqual(long['segments'], [])
+
+    def test_real_output_130_second_body_with_ten_short_music_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ('hook', 'body', 'music', 'state', 'out'):
+                (root / name).mkdir()
+            run('-f', 'lavfi', '-i', 'color=red:s=64x64:r=10:d=2', str(root / 'hook' / 'h.mp4'))
+            run('-f', 'lavfi', '-i', 'color=blue:s=64x64:r=10:d=130', str(root / 'body' / 'b.mp4'))
+            frequencies = [220 + 60*i for i in range(10)]
+            for i, f in enumerate(frequencies):
+                run('-f', 'lavfi', '-i', f'sine=frequency={f}:d={5+i%2}', str(root / 'music' / f'{i}.wav'))
+            config = VideoConfig(hook_dir=str(root / 'hook'), body_dirs=[str(root / 'body')],
+                t_hook=2, hook_r=1, body_full_duration=True, total_clips=2, duration_mode='clips',
+                vol_orig=0, vol_hook_orig=0, enable_gpu=False, resolution='64*64', fps=10, bitrate='300k',
+                bgm_tracks=dict(full=dict(enabled=False), hook=dict(enabled=False),
+                    body=dict(enabled=True, path=str(root / 'music'), volume=100, short_behavior='shuffle'))).model_dump()
+            config['out_dir'] = str(root / 'out')
+            logs = []
+            core = VideoMatrixCore(dict(config, task_name='shuffle-long-body'), logs.append, SharedMediaCache(str(root / 'state')))
+            try:
+                ok, reason = core.pre_flight_check()
+                self.assertTrue(ok, reason)
+                ok, output, _ = core.render_single_video(1, return_result=True)
+                self.assertTrue(ok, '\n'.join(logs))
+                self.assertAlmostEqual(core.output_configs[1]['body_duration'], 130)
+                self.assertAlmostEqual(core.output_configs[1]['total_duration'], 132)
+                self.assertTrue(any('随机拼接补齐' in line and '10 个不同文件' in line for line in logs))
+                raw = subprocess.run([FFMPEG, '-v', 'error', '-i', output, '-vn', '-ac', '1', '-ar', '8000',
+                    '-f', 'f32le', '-'], check=True, capture_output=True)
+                samples = array.array('f', raw.stdout)
+                self.assertGreaterEqual(len(samples), 131*8000)
+                self.assertLess(max(abs(v) for v in samples[:8000]), .001)
+                seen = set()
+                first_round = set()
+                basis = [[complex(math.cos(2*math.pi*f*i/8000), math.sin(2*math.pi*f*i/8000))
+                          for i in range(1600)] for f in frequencies]
+                for second in range(3,132):
+                    window = samples[second*8000:second*8000+1600]
+                    rms = math.sqrt(sum(v*v for v in window)/len(window))
+                    self.assertGreater(rms, .012, f'Silent at {second}s')
+                    levels = [abs(sum(a*b for a,b in zip(window, wave))) for wave in basis]
+                    dominant = levels.index(max(levels))
+                    seen.add(dominant)
+                    if second <= 57: first_round.add(dominant)
+                self.assertEqual(seen, set(range(10)))
+                self.assertEqual(first_round, set(range(10)))
+            finally:
+                core.temp_dir.cleanup()
 
     def test_real_output_track_scopes_loop_stop_and_input_indices(self):
         with tempfile.TemporaryDirectory() as folder:

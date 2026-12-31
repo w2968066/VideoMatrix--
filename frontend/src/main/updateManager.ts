@@ -73,6 +73,7 @@ export class UpdateManager {
       received: 0, total: 0, busy: false, resumable: 0, platform: options.platform, development: options.development, testMode: options.testMode === true, preferences }
   }
   snapshot(): UpdateState { return structuredClone(this.state) }
+  showInstallNotice(message: string) { if (this.state.phase === 'idle') this.update({ message }) }
   private update(values: Partial<UpdateState>) {
     if (this.disposed) return
     this.state = { ...this.state, ...values }
@@ -362,9 +363,9 @@ export class UpdateManager {
       const installer = await this.installerPath()
       const activity = await this.activity()
       if (activity.busy) throw new Error('有生产任务、压测或停止清理，请等待结束后再安装')
-      this.update({ phase: 'installing', message: '等待确认安装…' })
+      this.update({ phase: 'installing', message: this.options.platform.startsWith('win32') ? '等待确认更新并重启…' : '等待确认安装…' })
       const applied = await this.options.apply(installer, activity)
-      this.update({ phase: 'ready', message: applied && this.options.platform.startsWith('darwin') ? '已打开 DMG，请先退出软件，再将新版拖入应用程序。' : applied ? '已启动安装程序。' : '已取消安装，安装包保留。' })
+      this.update({ phase: 'ready', message: applied && this.options.platform.startsWith('darwin') ? '已打开 DMG，请先退出软件，再将新版拖入应用程序。' : applied ? '已交给静默更新安装器，完成后自动打开新版。' : '已取消安装，安装包保留。' })
     } catch (error) { this.update({ phase: this.installer ? 'ready' : 'error', message: (error as Error).message }); throw error }
     finally { this.locked = false }
   }

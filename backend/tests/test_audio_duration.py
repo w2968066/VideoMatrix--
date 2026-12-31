@@ -53,7 +53,7 @@ class AudioTimelineTests(unittest.TestCase):
             base['out_dir'] = str(root / 'out')
             cases = [
                 ('variable_full_body', {'body_full_duration': True, 'body_dirs': [str(root / 'full_body')], 't_body': 99}, 3, False),
-                ('body_full', {'body_full_duration': True, 'total_clips': 2, 't_body': 99, 'enable_variants': True}, 9, False),
+                ('body_full', {'body_full_duration': True, 'total_clips': 2, 't_body': 99}, 9, False),
                 ('body_full_bgm', {'body_full_duration': True, 'duration_mode': 'bgm'}, 2.375, True),
                 ('mixed_groups', {'body_mode': 'grouped', 'body_groups': [
                     dict(enabled=True, folder=str(root / 'body'), clip_count=1, clip_duration=99, full_duration=True),

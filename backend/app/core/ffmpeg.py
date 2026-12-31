@@ -346,7 +346,28 @@ def render_video(
     """
     from .hardware import session_for
     runtime = config if config is not None else {'enable_gpu': enable_gpu}
+    variant = runtime.get('_yidaobujian_encoding')
+
+    def execute(command):
+        if variant is not None:
+            from .yidaobujian import encoder_overrides
+
+            # These are the output encoder's option/value pairs from HardwareSession.
+            encoder_index = command.index('-c:v')
+            encoder = command[encoder_index + 1]
+            overrides = encoder_overrides(encoder, variant)
+            if encoder == 'libx264':
+                # CRF ignores -b:v on its own. Keep the user's chosen bitrate as its ceiling.
+                rate = str(runtime['bitrate'])
+                overrides.extend(['-maxrate', rate, '-bufsize', rate])
+            overridden = set(overrides[::2])
+            encoder_args = command[encoder_index + 2:-1]
+            kept = [value for key, option in zip(encoder_args[::2], encoder_args[1::2])
+                    if key not in overridden for value in (key, option)]
+            command = [*command[:encoder_index + 2], *kept, *overrides, command[-1]]
+        return run_process(command, is_cancelled, on_process, cwd=temp_dir)
+
     return session_for(runtime, log).run(
         cmd_base, [output_path], '混剪', is_cancelled, on_process,
-        runner=lambda command: run_process(command, is_cancelled, on_process, cwd=temp_dir),
+        runner=execute,
     )

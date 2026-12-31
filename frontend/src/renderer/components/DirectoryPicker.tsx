@@ -4,6 +4,7 @@ import { Checkbox } from './ui/checkbox'
 import { DirectoryThumbnail } from './DirectoryThumbnail'
 import { entryType, favoriteName, formatFileSize, formatModifiedAt, readBrowserPreferences, sortDirectoryEntries, writeBrowserPreferences, type SortKey, type ViewMode } from '../directoryView'
 import { useStore } from '../store'
+import { usePrivacy } from '../privacy'
 import { remapConfiguredPaths, remapPath, type PathChange } from '../directoryPathUpdates'
 import type { DirectoryAction } from '../../shared/directory'
 
@@ -27,7 +28,21 @@ export function useDirectoryPicker() {
   return { openDirectory, directoryPicker: request && <DirectoryPicker key={`${request.start}-${request.multi}`} request={request} finish={finish} /> }
 }
 
-function DirectoryPicker({ request, finish }: { request: PickerRequest; finish: (result: Result) => void }) {
+function DirectoryPicker(props: { request: PickerRequest; finish: (result: Result) => void }) {
+  const privacy = usePrivacy(state => state.enabled)
+  return privacy ? <PrivateDirectoryDialog finish={() => props.finish(null)} /> : <DirectoryPickerContents {...props} />
+}
+
+function PrivateDirectoryDialog({ finish }: { finish: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  useEffect(() => { dialog.current?.showModal() }, [])
+  return createPortal(<dialog ref={dialog} className="feature-help-dialog" aria-label="选择文件夹（隐私保护）" onClose={finish}>
+    <div className="help-heading"><h2>隐私保护</h2><button type="button" onClick={finish}>关闭</button></div>
+    <p>目录内容已隐藏。请关闭此窗口并关闭隐私模式后再浏览文件夹。</p>
+  </dialog>, document.body)
+}
+
+function DirectoryPickerContents({ request, finish }: { request: PickerRequest; finish: (result: Result) => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const contents = useRef<HTMLDivElement>(null)
   const opener = useRef<HTMLElement | null>(document.activeElement as HTMLElement)

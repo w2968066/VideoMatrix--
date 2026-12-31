@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from unittest.mock import patch
 
@@ -248,10 +249,13 @@ class RandomCoverTests(unittest.TestCase):
             service.tasks["e2e"] = status
             self.assertTrue(service._render_job(core, 1, status))
             output = status.output_files[0]
+            self.assertFalse(status.output_warnings)
             info = probe_media(output)
             video = next(item for item in info["streams"] if item["codec_type"] == "video")
             self.assertEqual((video["width"], video["height"]), (64, 64))
-            self.assertEqual(RandomCoverProcessor._frame_count(output, video, 3, 24), 72)
+            # The 4.0.4 engine with seed 91 produces 3.049 s at 24.49 fps.
+            self.assertAlmostEqual(float(Fraction(video["avg_frame_rate"])), 24.49, places=2)
+            self.assertEqual(RandomCoverProcessor._frame_count(output, video, 3.049, 24.49), 75)
             self.assertTrue(any(item["codec_type"] == "audio" for item in info["streams"]))
             self.assertEqual(dominant_channel(frame_bytes(output, 30)), 1)  # group 1 green at 1.25s
             self.assertEqual(dominant_channel(frame_bytes(output, 54)), 2)  # group 2 blue at 2.25s

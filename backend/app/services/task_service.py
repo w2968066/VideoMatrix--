@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Callable
 
 from ..core.video_matrix import VideoMatrixCore, SharedMediaCache
-from ..core.video_variant import VideoVariantProcessor, derive_variant_seed
+from ..core.render_utils import derive_variant_seed
 from ..core.timeline import apply_timeline_totals
 from ..core.video_cover import RandomCoverProcessor
 from ..core.hardware import HardwareSession, short_error
@@ -46,11 +46,11 @@ class TaskService:
         self.cores_lock = threading.Lock()
         self.log_buffers: Dict[str, List[str]] = {}
         self._log_lock = threading.Lock()
-        self.variant_processor = VideoVariantProcessor()
         self.cover_processor = RandomCoverProcessor()
         self.variant_processes: Dict[str, set[subprocess.Popen]] = {}
         self._benchmark_task_id: Optional[str] = None
         self._production_runs: Dict[str, _ProductionRun] = {}
+        self._update_locked = False
 
     def _create_log_callback(self, task_id: str) -> Callable:
         def callback(message: str):
@@ -141,6 +141,7 @@ class TaskService:
             created_at=datetime.now()
         )
         with self.cores_lock:
+            self._assert_not_updating_locked()
             if self._benchmark_task_id is not None:
                 raise TaskBusyError("智能压测尚未结束，请等待压测或停止后的清理完成再启动生产。")
             self.tasks[task_id] = status
@@ -176,6 +177,7 @@ class TaskService:
 
     def resume_task(self, task_id: str) -> bool:
         with self.cores_lock:
+            self._assert_not_updating_locked()
             status = self.tasks.get(task_id)
             if status is None:
                 return False
@@ -387,9 +389,6 @@ class TaskService:
         if not result or not output_path:
             return False
         stages = []
-        if core.config.get('enable_variants') and not output_config.get('_variant_applied'):
-            stages.append(('成品变换', self.variant_processor, derive_variant_seed(
-                int(core.config.get('variant_seed') or 0), core.task_name, idx)))
         if core.config.get('enable_random_cover') and not output_config.get('_cover_applied'):
             stages.append(('随机封面', self.cover_processor, derive_variant_seed(
                 int(core.config.get('_cover_seed') or 0), core.task_name + ':cover', idx)))
@@ -484,16 +483,32 @@ class TaskService:
     def get_activity(self) -> dict:
         """Small updater gate: no logs, media probing, or task configuration copies."""
         with self.cores_lock:
-            busy = (self._benchmark_task_id is not None
-                    or any(task.status in ('pending', 'running') for task in self.tasks.values())
-                    or any(run.active for run in self._production_runs.values())
-                    or any(self.active_cores.values()) or any(self.variant_processes.values()))
-            resumable = sum(
-                1 for task_id, run in self._production_runs.items()
-                if task_id in self.tasks and self.tasks[task_id].status in ('stopped', 'partial', 'failed')
-                and (run.jobs is None or len(run.outputs) < len(run.jobs))
-            )
-            return {'busy': bool(busy), 'resumable': resumable}
+            return self._activity_locked()
+
+    def _activity_locked(self) -> dict:
+        busy = (self._benchmark_task_id is not None
+                or any(task.status in ('pending', 'running') for task in self.tasks.values())
+                or any(run.active for run in self._production_runs.values())
+                or any(self.active_cores.values()) or any(self.variant_processes.values()))
+        resumable = sum(
+            1 for task_id, run in self._production_runs.items()
+            if task_id in self.tasks and self.tasks[task_id].status in ('stopped', 'partial', 'failed')
+            and (run.jobs is None or len(run.outputs) < len(run.jobs))
+        )
+        return {'busy': bool(busy), 'resumable': resumable}
+
+    def _assert_not_updating_locked(self):
+        if self._update_locked:
+            raise TaskBusyError('软件正在准备更新，请等待更新完成后再启动任务。')
+
+    def set_update_lock(self, locked: bool) -> dict:
+        """Atomically reserve idle state against task/create/resume/benchmark."""
+        with self.cores_lock:
+            activity = self._activity_locked()
+            if locked and activity['busy']:
+                raise TaskBusyError('有任务或停止清理尚未结束，不能准备更新。')
+            self._update_locked = locked
+            return {**activity, 'locked': locked}
 
     def get_logs(self, task_id: str) -> List[str]:
         with self._log_lock:
@@ -521,7 +536,16 @@ class TaskService:
             if ok:
                 capacity = core.n_total if isinstance(core.n_total, int) else "无限"
                 total_capacity += core.n_total if isinstance(core.n_total, int) else 9999
-                report.append({"name": t['name'], "ok": True, "capacity": capacity, "message": f"可产出: {capacity} 个"})
+                message = f"可产出: {capacity} 个"
+                body = (task_cfg.get('bgm_tracks') or {}).get('body') or {}
+                if body.get('enabled') and body.get('path', '').strip():
+                    count = len({item['file'] for item in core.bgm_track_pools.get('body', [])})
+                    mode = body.get('short_behavior', 'loop')
+                    action = {'loop': '单曲循环', 'stop': '播完停止', 'shuffle': '随机拼接补齐'}[mode]
+                    if mode == 'shuffle' and count == 1:
+                        action = '仅一首，短时循环。多首拼接请选择含多首音乐的目录'
+                    message += f"。Body BGM 可用 {count} 首，音量 {body['volume']:g}%，音乐不足时{action}"
+                report.append({"name": t['name'], "ok": True, "capacity": capacity, "message": message})
             else:
                 report.append({"name": t['name'], "ok": False, "capacity": 0, "message": msg})
 
@@ -549,14 +573,18 @@ class TaskService:
                 except OSError as exc:
                     self._create_log_callback(task_id)(f'>>> [压测] 临时文件暂未能清理：{exc}')
 
-    def _benchmark_trial(self, config, plans, directory, snapshot, concurrency, visible, label, log):
+    def _benchmark_trial(self, config, plans, directory, snapshot, concurrency, visible, label, log,
+                         comparison_output=None):
         """Measure the same independent job plans through the production renderer."""
+        log_label = '对照' if comparison_output is not None else '压测'
         directory.mkdir(parents=True, exist_ok=True)
         cache = self._benchmark_cache(directory / 'state', snapshot)
-        trial = TaskStatus(task_id=visible.task_id, task_name=label, status='running',
-                           created_at=datetime.now(), total=len(plans))
-        # Only this private status receives output paths. The visible task tracks
-        # cancellation/processes but must never advertise temporary test videos.
+        trial = visible if comparison_output is not None else TaskStatus(
+            task_id=visible.task_id, task_name=label, status='running',
+            created_at=datetime.now(), total=len(plans),
+        )
+        first_output_index = len(trial.output_files)
+        # Ordinary benchmark paths stay private because those files are temporary.
         reasons, encoders, limits = [], set(), []
         metrics_lock = threading.Lock()
 
@@ -578,7 +606,7 @@ class TaskService:
         session, cores = None, []
         started = None
         visible.message = f'{label}：固定 {len(plans)} 条样本，{concurrency} 路并发'
-        log(f'>>> [压测] {visible.message}')
+        log(f'>>> [{log_label}] {visible.message}')
         try:
             session = HardwareSession(
                 {**config, 'concurrent_tasks': concurrency}, log=record, update=update,
@@ -588,10 +616,13 @@ class TaskService:
                 if visible.status == 'stopped':
                     break
                 cfg = copy.deepcopy(plan['config'])
-                output = directory / f"job-{plan['slot']:02d}"
+                output = comparison_output if comparison_output is not None else directory / f"job-{plan['slot']:02d}"
                 output.mkdir(exist_ok=True)
                 cfg.update(out_dir=str(output), target_count=1, concurrent_tasks=concurrency,
                            _selection_seed=plan['seed'], _hardware_session=session)
+                if comparison_output is not None:
+                    cfg.update(_comparison_output_stem=f"{plan['slot']:02d}_{label}",
+                               _comparison_fast=config['_comparison_fast'])
                 core = VideoMatrixCore(cfg, record, cache)
                 core.hook_pool = [copy.deepcopy(plan['hook'])]
                 for name, pool in plan['pools'].items():
@@ -620,12 +651,12 @@ class TaskService:
                         future.result()
                     except Exception as exc:
                         reasons.append(f'渲染异常：{exc}')
-                        log(f'>>> [压测] {label}渲染异常：{exc}')
+                        log(f'>>> [{log_label}] {label}渲染异常：{exc}')
                     if visible.status != 'stopped':
                         visible.current += 1
                         visible.progress = min(99, int(visible.current / max(1, visible.total) * 100))
                         visible.updated_at = datetime.now()
-                        log(f'>>> [压测进度] {visible.current}/{visible.total}（{visible.progress}%）')
+                        log(f'>>> [{log_label}进度] {visible.current}/{visible.total}（{visible.progress}%）')
             seconds = time.perf_counter() - started
         finally:
             # Executor.__exit__ joins workers before sessions/directories close.
@@ -633,18 +664,19 @@ class TaskService:
                 session.close()
             self._benchmark_release_cores(visible.task_id, cores)
 
-        complete = [path for path in trial.output_files if not trial.output_warnings.get(path)]
+        outputs = trial.output_files[first_output_index:]
+        complete = [path for path in outputs if not trial.output_warnings.get(path)]
         if len(complete) != len(plans):
             reasons.append(f'完整完成 {len(complete)}/{len(plans)} 条（后处理警告也视为未完整完成）')
         effective = min(limits, default=concurrency)
         if effective < concurrency:
             reasons.append(f'实际有效并发降至 {effective} 路，低于请求的 {concurrency} 路')
         if visible.status == 'stopped':
-            reasons.append('用户已停止压测')
+            reasons.append(f'用户已停止{log_label}')
         reasons = list(dict.fromkeys(reasons))
         result = {
             'concurrent': concurrency, 'sample_count': len(plans),
-            'completed_count': len(complete), 'usable_count': len(trial.output_files),
+            'completed_count': len(complete), 'usable_count': len(outputs),
             'total_time': round(seconds, 3),
             'avg_per_video': round(seconds / len(complete), 3) if complete else None,
             'videos_per_minute': round(len(complete) * 60 / max(seconds, 0.001), 2),
@@ -652,36 +684,103 @@ class TaskService:
             'stable': not reasons, 'reason': '；'.join(reasons), 'reasons': reasons,
             'effective_concurrency': effective, 'encoders': sorted(encoders),
         }
-        log(f">>> [压测] {label}：完整 {len(complete)}/{len(plans)} 条，共 {seconds:.2f} 秒，"
-            f"{result['videos_per_minute']:.2f} 条/分钟" + ('；不参与推荐：' + result['reason'] if reasons else '；稳定完成'))
+        log(f">>> [{log_label}] {label}：完整 {len(complete)}/{len(plans)} 条，共 {seconds:.2f} 秒，"
+            f"{result['videos_per_minute']:.2f} 条/分钟" + ('；' + result['reason'] if reasons else '；稳定完成'))
         return result
 
-    def get_benchmark(self, config: VideoConfig) -> dict:
-        raw_config = self._normalize_config(config.model_dump())
-        task_id = 'benchmark-' + str(uuid.uuid4())
-        visible = TaskStatus(task_id=task_id, task_name='智能压测', status='running', created_at=datetime.now())
+    def start_variant_comparison(self, config: VideoConfig) -> str:
+        raw_config = self._normalize_config({**config.model_dump(), 'enable_variants': True})
+        task_id = 'variant-comparison-' + str(uuid.uuid4())
+        visible = TaskStatus(task_id=task_id, task_name='提速前后对照', status='running',
+                             total=20, created_at=datetime.now())
         with self.cores_lock:
-            if (self._benchmark_task_id is not None
-                    or any(task.status in ('pending', 'running') for task in self.tasks.values())
-                    or any(run.active for run in self._production_runs.values())
-                    or any(self.active_cores.values()) or any(self.variant_processes.values())):
-                raise TaskBusyError('已有生产任务或压测正在运行/停止清理，请等待结束后再压测。')
+            self._assert_not_updating_locked()
+            if self._activity_locked()['busy']:
+                raise TaskBusyError('已有任务运行或正在清理，请等待结束后再开始对照。')
             self._benchmark_task_id = task_id
             self.tasks[task_id] = visible
             self.log_buffers[task_id] = []
+            try:
+                threading.Thread(target=self._run_variant_comparison, args=(raw_config, visible),
+                                 daemon=True).start()
+            except Exception:
+                self.tasks.pop(task_id)
+                self.log_buffers.pop(task_id)
+                self._benchmark_task_id = None
+                raise
+        return task_id
+
+    def _run_variant_comparison(self, config, visible):
+        task_id = visible.task_id
         log = self._create_log_callback(task_id)
-        root, output_base, templates = None, None, []
-        response = {'task_id': task_id, 'sample_count': 0, 'note': '', 'results': {},
-                    'verification_results': {}, 'best_concurrent': None, 'best_result': None}
+        count = visible.total // 2
         try:
-            visible.message = '正在预检素材并冻结相同的压测样本'
-            log('>>> [压测] 正在准备固定素材；各档使用相同样本、输出盘和完整后处理。')
-            tasks = self._get_tasks_from_config(raw_config)
-            output_base = Path(raw_config['base_out_dir']).resolve()
-            output_base.mkdir(parents=True, exist_ok=True)
-            root = Path(tempfile.mkdtemp(prefix='.videomatrix-benchmark-', dir=str(output_base))).resolve()
             with self.shared_cache.lock:
-                snapshot = (copy.deepcopy(self.shared_cache.media_cache), set(self.shared_cache.usage_history))
+                snapshot = (copy.deepcopy(self.shared_cache.media_cache), set())
+            output_base = Path(config['base_out_dir']).resolve()
+            output_base.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='.videomatrix-comparison-', dir=output_base) as temporary:
+                scratch = Path(temporary)
+                log(f">>> [对照] 固定 {count} 组素材和输出参数，去重强度 {config['variant_master_pct']}%。")
+                plans, trial_snapshot = self._prepare_benchmark_plans(
+                    config, scratch, snapshot, visible, log, count, '对照',
+                )
+                if visible.status == 'stopped':
+                    return
+                if not plans:
+                    raise ValueError('没有可用素材支撑对照测试，详情见预检日志。')
+                if len(plans) < count:
+                    log(f'>>> [对照] 不重复的 Hook 样本只有 {len(plans)} 条，循环使用以补足 {count} 组。')
+                    original = plans[:]
+                    for slot in range(len(plans) + 1, count + 1):
+                        plan = original[(slot - 1) % len(original)]
+                        plans.append({**plan, 'slot': slot, 'index': slot,
+                                      'seed': derive_variant_seed(plan['seed'], 'comparison', slot)})
+
+                stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+                output = Path(tempfile.mkdtemp(prefix=f'提速对照-{stamp}-', dir=output_base))
+                log(f'>>> [对照] 成片目录：{output}')
+                concurrency = max(1, int(config.get('concurrent_tasks', 3)))
+                results = {}
+                for fast, label in ((False, '提速前'), (True, '提速后')):
+                    if visible.status == 'stopped':
+                        break
+                    results[label] = self._benchmark_trial(
+                        {**config, '_comparison_fast': fast}, plans, scratch / label,
+                        trial_snapshot, concurrency, visible, label, log, comparison_output=output / label,
+                    )
+
+            if visible.status != 'stopped':
+                self._finalize_status(visible)
+                visible.progress = 100
+                before, after = results['提速前'], results['提速后']
+                timing = f"提速前 {before['total_time']:.2f} 秒，提速后 {after['total_time']:.2f} 秒"
+                if (before['stable'] and after['stable'] and before['encoders'] == after['encoders']
+                        and before['effective_concurrency'] == after['effective_concurrency']
+                        and after['total_time'] > 0):
+                    timing += f"，本轮耗时比 {before['total_time'] / after['total_time']:.2f} 倍"
+                visible.message = f'{visible.message} {timing}。'
+                log(f'>>> [对照完成] {visible.message}')
+        except Exception as exc:
+            if visible.status != 'stopped':
+                visible.status = 'partial' if visible.output_files else 'failed'
+                visible.message = f'对照测试未完成：{exc}'
+                log(f'>>> [对照] {visible.message}')
+        finally:
+            if visible.status == 'stopped':
+                visible.message = f'已停止对照测试，保留 {len(visible.output_files)} 条成片。'
+                log(f'>>> [对照] {visible.message}')
+            with self.cores_lock:
+                visible.updated_at = datetime.now()
+                self.active_cores.pop(task_id, None)
+                self.variant_processes.pop(task_id, None)
+                self._benchmark_task_id = None
+
+    def _prepare_benchmark_plans(self, raw_config, root, snapshot, visible, log, count, label):
+        task_id = visible.task_id
+        templates = []
+        try:
+            tasks = self._get_tasks_from_config(raw_config)
             prepared_cache = self._benchmark_cache(root / 'prepared-state', snapshot)
             master_seed = random.SystemRandom().randrange(0, 2**63)
             pool_names = ('body_pool', 'body_group_pools', 'bgm_pool', 'bgm_track_pools', 'voice_pool')
@@ -690,7 +789,7 @@ class TaskService:
                     break
                 cfg = copy.deepcopy(raw_config)
                 cfg.update(task_name=task['name'], hook_dir=task['hook_dir'], body_dirs=task['body_dirs'],
-                           out_dir=str(root / 'prepare'), target_count=8,
+                           out_dir=str(root / 'prepare'), target_count=count,
                            _selection_seed=derive_variant_seed(master_seed, task['name'], 0))
                 core = VideoMatrixCore(cfg, log, prepared_cache)
                 templates.append(core)
@@ -701,7 +800,7 @@ class TaskService:
                         self.active_cores.setdefault(task_id, []).append(core)
                 ok, message = core.pre_flight_check()
                 if not ok:
-                    log(f'>>> [压测] {task["name"]}预检未通过：{message}')
+                    log(f'>>> [{label}] {task["name"]}预检未通过：{message}')
                     core.hook_pool = []
                 elif cfg.get('enable_srt'):
                     cfg['_benchmark_srt_files'] = sorted(core._scan_files(cfg['srt_dir'], ('.srt',)))
@@ -710,10 +809,10 @@ class TaskService:
             # Each job gets its own RNG, so thread scheduling cannot change its
             # Body/BGM/voice/subtitle choices when concurrency changes.
             plans, indices, cycles, frozen_pools = [], {}, {}, {}
-            while len(plans) < 8 and visible.status != 'stopped':
+            while len(plans) < count and visible.status != 'stopped':
                 added = False
                 for template in templates:
-                    if len(plans) >= 8:
+                    if len(plans) >= count:
                         break
                     if not template.hook_pool:
                         continue
@@ -741,8 +840,39 @@ class TaskService:
                     added = True
                 if not added:
                     break
+            with prepared_cache.lock:
+                trial_snapshot = (copy.deepcopy(prepared_cache.media_cache), set(snapshot[1]))
+            return plans, trial_snapshot
+        finally:
             self._benchmark_release_cores(task_id, templates)
-            templates.clear()
+
+    def get_benchmark(self, config: VideoConfig) -> dict:
+        raw_config = self._normalize_config(config.model_dump())
+        task_id = 'benchmark-' + str(uuid.uuid4())
+        visible = TaskStatus(task_id=task_id, task_name='智能压测', status='running', created_at=datetime.now())
+        with self.cores_lock:
+            self._assert_not_updating_locked()
+            if (self._benchmark_task_id is not None
+                    or any(task.status in ('pending', 'running') for task in self.tasks.values())
+                    or any(run.active for run in self._production_runs.values())
+                    or any(self.active_cores.values()) or any(self.variant_processes.values())):
+                raise TaskBusyError('已有生产任务或压测正在运行/停止清理，请等待结束后再压测。')
+            self._benchmark_task_id = task_id
+            self.tasks[task_id] = visible
+            self.log_buffers[task_id] = []
+        log = self._create_log_callback(task_id)
+        root, output_base = None, None
+        response = {'task_id': task_id, 'sample_count': 0, 'note': '', 'results': {},
+                    'verification_results': {}, 'best_concurrent': None, 'best_result': None}
+        try:
+            visible.message = '正在预检素材并冻结相同的压测样本'
+            log('>>> [压测] 正在准备固定素材；各档使用相同样本、输出盘和完整后处理。')
+            output_base = Path(raw_config['base_out_dir']).resolve()
+            output_base.mkdir(parents=True, exist_ok=True)
+            root = Path(tempfile.mkdtemp(prefix='.videomatrix-benchmark-', dir=str(output_base))).resolve()
+            with self.shared_cache.lock:
+                snapshot = (copy.deepcopy(self.shared_cache.media_cache), set(self.shared_cache.usage_history))
+            plans, trial_snapshot = self._prepare_benchmark_plans(raw_config, root, snapshot, visible, log, 8, '压测')
             sample_count = len(plans)
             response['sample_count'] = sample_count
             if visible.status == 'stopped':
@@ -759,9 +889,6 @@ class TaskService:
                 response['note'] += '剩余可用 Hook 不足 8 条，样本不足，不自动推荐并发。'
             log('>>> [压测] ' + response['note'])
             visible.total = 1 + sample_count * 6
-            with prepared_cache.lock:
-                trial_snapshot = (copy.deepcopy(prepared_cache.media_cache), set(snapshot[1]))
-
             def trial(n, label, subset=plans):
                 return self._benchmark_trial(raw_config, subset, root / label, trial_snapshot, n, visible, label, log)
 
@@ -805,7 +932,6 @@ class TaskService:
             raise
         finally:
             try:
-                self._benchmark_release_cores(task_id, templates)
                 if root is not None and root.exists():
                     if root.resolve() != root or root.parent != output_base or not root.name.startswith('.videomatrix-benchmark-'):
                         log(f'>>> [压测] 临时路径校验失败，已保留目录：{root}')

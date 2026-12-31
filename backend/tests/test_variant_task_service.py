@@ -23,23 +23,12 @@ class FakeCore:
         self.messages.append(message)
 
 
-class FailingVariantProcessor:
-    def process(self, *_args, **_kwargs):
-        raise RuntimeError("variant failed")
-
-
-class UnexpectedVariantProcessor:
-    def process(self, *_args, **_kwargs):
-        raise AssertionError("disabled output transformer must not be called")
-
-
 class VariantTaskServiceTests(unittest.TestCase):
     def test_fused_fallback_warning_is_visible_without_second_transform(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             output_path = str(Path(temp_dir) / 'fallback.mp4')
             Path(output_path).write_bytes(b'base-preserved')
             service = TaskService()
-            service.variant_processor = UnexpectedVariantProcessor()
             status = TaskStatus(task_id='fused-fallback', task_name='demo', status='running', created_at=datetime.now())
             core = FakeCore(output_path)
             core.output_configs = {1: {**core.config, '_variant_applied': {'skipped': True},
@@ -53,7 +42,6 @@ class VariantTaskServiceTests(unittest.TestCase):
             output_path = str(Path(temp_dir) / "fused.mp4")
             Path(output_path).write_bytes(b"already-transformed")
             service = TaskService()
-            service.variant_processor = UnexpectedVariantProcessor()
             status = TaskStatus(
                 task_id="task-fused", task_name="demo", status="running",
                 created_at=datetime.now(),
@@ -71,7 +59,6 @@ class VariantTaskServiceTests(unittest.TestCase):
             output_path = str(Path(temp_dir) / "base.mp4")
             Path(output_path).write_bytes(b"base-video")
             service = TaskService()
-            service.variant_processor = UnexpectedVariantProcessor()
             status = TaskStatus(
                 task_id="task-disabled",
                 task_name="demo",
@@ -85,28 +72,20 @@ class VariantTaskServiceTests(unittest.TestCase):
             self.assertEqual(status.output_files, [output_path])
             self.assertEqual(status.output_elapsed[output_path], 2.0)
 
-    def test_variant_failure_keeps_base_output_successful(self):
+    def test_old_core_without_a_marker_still_has_no_variant_postprocess(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             output_path = str(Path(temp_dir) / "base.mp4")
             Path(output_path).write_bytes(b"base-video")
             service = TaskService()
-            service.variant_processor = FailingVariantProcessor()
             status = TaskStatus(
-                task_id="task-1",
-                task_name="demo",
-                status="running",
+                task_id="task-1", task_name="demo", status="running",
                 created_at=datetime.now(),
             )
-            service.tasks[status.task_id] = status
-            core = FakeCore(output_path)
-
-            self.assertTrue(service._render_job(core, 1, status))
+            self.assertTrue(service._render_job(FakeCore(output_path), 1, status))
             self.assertEqual(Path(output_path).read_bytes(), b"base-video")
             self.assertEqual(status.output_files, [output_path])
-            self.assertGreaterEqual(status.output_elapsed[output_path], 2.0)
-            self.assertTrue(any("已保留原成片" in item for item in core.messages))
-            self.assertIn('成品变换未完成', status.output_warnings[output_path])
-            self.assertFalse(any('最终完成' in item for item in core.messages))
+            self.assertFalse(status.output_warnings)
+
 
     def test_stop_during_cover_registers_preserved_video_with_warning(self):
         with tempfile.TemporaryDirectory() as temp_dir:

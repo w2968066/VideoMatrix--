@@ -9,27 +9,14 @@ import { SourceFramingSettings } from './SourceFramingSettings'
 import { FeatureHelp } from './FeatureHelp'
 import { BgmPanel } from './BgmPanel'
 import UpdateControl from './UpdateControl'
+import { PrivatePathInput, PrivacyControl } from './PrivacyControl'
+import { privateText, usePrivacy } from '../privacy'
 import { useDirectoryPicker } from './DirectoryPicker'
 
 const RESOLUTION_PRESETS = [
   { label: '1080P', value: '1080*1920' },
   { label: '2K', value: '1440*2560' },
 ]
-
-const VARIANT_STRENGTH_INFO = {
-  mild: {
-    label: '轻度',
-    description: '微裁切每个方向两侧合计最多 0.5%，尽量保留原构图。',
-  },
-  balanced: {
-    label: '标准',
-    description: '微裁切每个方向两侧合计最多 1%，适合日常使用。',
-  },
-  strong: {
-    label: '增强',
-    description: '微裁切每个方向两侧合计最多 2%，画面变化更明显。',
-  },
-} as const
 
 const LAST_BROWSE_DIRS_KEY = 'vm-last-browse-dirs'
 
@@ -250,6 +237,7 @@ function BodyGroupRow({ index, group, onChange, onBrowse, onOpen }: {
   onBrowse: () => void
   onOpen: () => void
 }) {
+  const privacy = usePrivacy(state => state.enabled)
   return (
     <div className={`grid grid-cols-[42px_minmax(0,1fr)_54px_54px_96px] items-center gap-1 rounded-[5px] border px-1.5 py-1 ${group.enabled ? 'border-accent/28 bg-accent/[0.035]' : 'border-border/[0.07] bg-foreground/[0.012]'}`}>
       <button type="button" role="switch" aria-checked={group.enabled} onClick={() => onChange({ enabled: !group.enabled })}
@@ -257,10 +245,10 @@ function BodyGroupRow({ index, group, onChange, onBrowse, onOpen }: {
         组 {index + 1}
       </button>
       <div className="flex min-w-0 items-center gap-1">
-        <input aria-label={`Body ${index + 1} 文件夹`} value={group.folder} onChange={(e) => onChange({ folder: e.target.value })} placeholder="Body 文件夹"
+        <PrivatePathInput aria-label={`Body ${index + 1} 文件夹`} value={group.folder} onChange={(e) => onChange({ folder: e.target.value })} placeholder="Body 文件夹"
           className="h-6 min-w-0 flex-1 rounded-[4px] border border-border/[0.10] bg-background-elev px-2 font-mono text-[10px] text-foreground outline-none placeholder:text-muted-foreground/55 focus:border-accent/70" />
-        <button type="button" onClick={onOpen} disabled={!group.folder} title="打开路径" className="h-6 w-6 shrink-0 rounded-[4px] border border-border/[0.08] text-[10px] text-muted-foreground hover:text-accent disabled:opacity-35">开</button>
-        <button type="button" onClick={onBrowse} className="h-6 shrink-0 rounded-[4px] border border-border/[0.08] px-1.5 text-[9px] text-foreground/85 hover:border-accent/50 hover:text-accent">浏览</button>
+        <button type="button" onClick={onOpen} disabled={privacy || !group.folder} title="打开路径" className="h-6 w-6 shrink-0 rounded-[4px] border border-border/[0.08] text-[10px] text-muted-foreground hover:text-accent disabled:opacity-35">开</button>
+        <button type="button" onClick={onBrowse} disabled={privacy} className="h-6 shrink-0 rounded-[4px] border border-border/[0.08] px-1.5 text-[9px] text-foreground/85 hover:border-accent/50 hover:text-accent">浏览</button>
       </div>
       <input aria-label={`Body ${index + 1} 片段数量`} type="number" min="1" step="1" value={String(group.clip_count)} onChange={(e) => onChange({ clip_count: e.target.value })} inputMode="numeric" title="片段数（至少 1）" placeholder="片段"
         className="h-6 min-w-0 rounded-[4px] border border-border/[0.10] bg-background-elev px-1.5 text-center font-mono text-[10px] text-foreground outline-none focus:border-accent/70" />
@@ -299,6 +287,7 @@ function TaskRow({ task, stopping, resuming, onStop, onResume }: {
   task: TaskStatus; stopping: boolean; resuming: boolean
   onStop: (task: TaskStatus) => void; onResume: (task: TaskStatus) => void
 }) {
+  const privacy = usePrivacy(state => state.enabled)
   const tone: Record<string, { bar: string; text: string; label: string }> = {
     pending:   { bar: 'bg-muted-foreground/40', text: 'text-muted-foreground', label: '等待' },
     running:   { bar: 'bg-accent',              text: 'text-accent',           label: '运行' },
@@ -313,6 +302,7 @@ function TaskRow({ task, stopping, resuming, onStop, onResume }: {
   const resumable = Boolean(task.can_resume) && ['stopped', 'partial', 'failed'].includes(task.status)
   const resumeHint = draining ? '等待停止清理完成后再继续'
     : active ? '任务正在运行'
+    : task.task_id.startsWith('variant-comparison-') ? '对照测试需重新开始，已完成成片保留'
     : task.task_id.startsWith('benchmark-') ? '压测需重新开始，不续跑旧样本'
     : resumable ? '沿用原任务参数，仅生成剩余视频；保留已产出结果'
     : '没有可继续的剩余视频；仅支持本次打开软件时创建的生产任务'
@@ -320,13 +310,13 @@ function TaskRow({ task, stopping, resuming, onStop, onResume }: {
     <div data-task-id={task.task_id} className="py-1.5 border-b border-border/[0.04] last:border-0">
       <div className="flex items-center gap-2">
         <span className={`min-w-8 shrink-0 text-[10px] font-mono ${t.text}`}>{t.label}</span>
-        <span className="flex-1 text-[11px] text-foreground/85 truncate">{task.task_name}</span>
+        <span className="flex-1 text-[11px] text-foreground/85 truncate">{privateText(task.task_name, privacy, '任务名称已隐藏')}</span>
         {task.acceleration && task.status === 'running' && (
           <span
             className={`max-w-44 truncate text-[10px] ${task.acceleration_warning ? 'text-amber-400' : 'text-muted-foreground'}`}
-            title={task.acceleration_warning || task.acceleration}
+            title={privacy ? undefined : task.acceleration_warning || task.acceleration}
           >
-            {task.acceleration_warning || task.acceleration}
+            {privateText(task.acceleration_warning || task.acceleration, privacy, '加速详情已隐藏')}
           </span>
         )}
         {task.total > 0 && (
@@ -346,14 +336,14 @@ function TaskRow({ task, stopping, resuming, onStop, onResume }: {
             onClick={() => onStop(task)}
             disabled={!active || draining || resuming}
             title={active ? '仅停止这个任务，保留已产出视频' : draining ? '正在停止并清理子进程' : '当前任务未运行'}
-            aria-label={`停止任务 ${task.task_name}`}
+            aria-label={`停止任务 ${privateText(task.task_name, privacy, '名称已隐藏')}`}
             className="h-6 min-w-[64px] shrink-0 cursor-pointer rounded-[3px] border border-hot/30 px-2 text-[10px] text-hot transition-colors hover:bg-hot/10 focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-40"
           >
             {draining ? '停止中…' : '停止'}
           </button>
           <button type="button" onClick={() => onResume(task)}
             disabled={!resumable || draining || resuming} title={resumeHint}
-            aria-label={`继续任务 ${task.task_name}`}
+            aria-label={`继续任务 ${privateText(task.task_name, privacy, '名称已隐藏')}`}
             className="h-6 min-w-[64px] shrink-0 cursor-pointer rounded-[3px] border border-accent/35 px-2 text-[10px] text-accent transition-colors hover:bg-accent/10 focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-40">
             {resuming ? '继续中…' : '继续'}
           </button>
@@ -363,7 +353,7 @@ function TaskRow({ task, stopping, resuming, onStop, onResume }: {
       </div>
       {task.message && (
         <div className={`mt-1 text-[10px] leading-4 break-words ${task.status === 'partial' ? 'text-accent' : 'text-muted-foreground'}`}>
-          {task.message}
+          {privateText(task.message, privacy, '任务详情已隐藏')}
         </div>
       )}
     </div>
@@ -372,6 +362,7 @@ function TaskRow({ task, stopping, resuming, onStop, onResume }: {
 
 // ─── Page ─────────────────────────────────────────────────────────────────────
 export default function SinglePage() {
+  const privacy = usePrivacy(state => state.enabled)
   const { openDirectory, directoryPicker } = useDirectoryPicker()
   const { config, setConfig, tasks, logs, appendLog, clearLogs, addToast, scannedFiles } = useStore()
   const [isRunning, setIsRunning] = useState(false)
@@ -384,7 +375,9 @@ export default function SinglePage() {
   const [benchmarkRunning, setBenchmarkRunning] = useState(false)
   const [benchmarkProgress, setBenchmarkProgress] = useState(0)
   const benchmarkTaskRef = useRef<string | null>(null)
-  const activeBenchmark = benchmarkRunning || tasks.some(task => task.task_id.startsWith('benchmark-') && ['pending', 'running'].includes(task.status))
+  const activeBenchmark = benchmarkRunning || tasks.some(task =>
+    (task.task_id.startsWith('benchmark-') || task.task_id.startsWith('variant-comparison-'))
+    && ['pending', 'running'].includes(task.status))
   const [preflightRunning, setPreflightRunning] = useState(false)
   const [completionNotice, setCompletionNotice] = useState<string | null>(null)
   const [contactVisible, setContactVisible] = useState(false)
@@ -541,7 +534,6 @@ export default function SinglePage() {
   const running = tasks.filter(t => t.status === 'running').length
   const subtitleYPercent = Math.max(8, Math.min(92, Number(config.subtitle_y_percent) || 92))
   const subtitleFontSizePercent = Math.max(3, Math.min(9, Number(config.subtitle_font_size_percent) || 5.6))
-  const variantBlendOpacityPercent = Math.max(1, Math.min(15, (Number(config.variant_blend_opacity) || 0.03) * 100))
   const randomResolutionOptions = config.random_resolution_enabled
     ? getRandomResolutionOptions(config.resolution, config.random_resolution_min, config.random_resolution_max) : null
   const enabledBodyGroups = config.body_groups.filter((group) => group.enabled)
@@ -581,7 +573,13 @@ export default function SinglePage() {
   }
   const splitPathList = (raw: string) =>
     raw.split(';').map(p => p.trim()).filter(Boolean)
+  const blockPrivateFileAction = () => {
+    if (!usePrivacy.getState().enabled) return false
+    addToast('关闭隐私模式后可浏览或打开文件', 'info')
+    return true
+  }
   const openConfiguredPath = (raw: string, fileMode = false) => {
+    if (blockPrivateFileAction()) return
     const paths = splitPathList(raw)
     paths.forEach((p) => {
       if (!p) return
@@ -598,10 +596,6 @@ export default function SinglePage() {
     }
     if (!config.hook_dir) {
       addToast('请填写 Hook', 'warning')
-      return null
-    }
-    if (config.enable_variants && config.variant_blend_enabled && !config.variant_blend_path.trim()) {
-      addToast('已开启 B 画面混合，请先选择 B 画面视频', 'warning')
       return null
     }
     const bodyDirs = config.body_dirs.length > 0 ? config.body_dirs : [config.hook_dir]
@@ -629,6 +623,7 @@ export default function SinglePage() {
   }
 
   const browse = async (key: string, multi = false) => {
+    if (blockPrivateFileAction()) return
     if (!window.electronAPI) { addToast('请在 Electron 中运行', 'warning'); return }
     const currentPath = key === 'body_dirs'
       ? config.body_dirs.join(';')
@@ -669,6 +664,7 @@ export default function SinglePage() {
   }
 
   const browseBodyGroup = async (index: number) => {
+    if (blockPrivateFileAction()) return
     if (!window.electronAPI) { addToast('请在 Electron 中运行', 'warning'); return }
     const group = config.body_groups[index]
     const key = `body_group_${index}`
@@ -679,6 +675,7 @@ export default function SinglePage() {
   }
 
   const browseFile = async (key: string) => {
+    if (blockPrivateFileAction()) return
     if (!window.electronAPI) { addToast('请在 Electron 中运行', 'warning'); return }
     const currentPath = String(config[key as keyof typeof config] || '')
     const selectedPath = await window.electronAPI.openFile(
@@ -691,22 +688,12 @@ export default function SinglePage() {
     }
   }
 
-  const browseVariantBlend = async () => {
-    if (!window.electronAPI) { addToast('请在 Electron 中运行', 'warning'); return }
-    const selectedPath = await window.electronAPI.openFile(
-      [{ name: '视频', extensions: ['mp4', 'mov', 'mkv', 'avi', 'webm', 'm4v'] }],
-      browseStartDirectory('variant_blend_path', config.variant_blend_path, true),
-    )
-    if (!selectedPath) return
-    rememberBrowseDirectory('variant_blend_path', selectedPath, true)
-    setConfig({ variant_blend_path: selectedPath, variant_blend_enabled: true })
-  }
-
   const updateBgmTrack = (scope: BgmScope, patch: Partial<BgmTrack>) => {
     const tracks = config.bgm_tracks!
     setConfig({ bgm_tracks: { ...tracks, [scope]: { ...tracks[scope], ...patch } } })
   }
   const browseBgmTrack = async (scope: BgmScope, file: boolean) => {
+    if (blockPrivateFileAction()) return
     if (!window.electronAPI) { addToast('请在 Electron 中运行', 'warning'); return }
     const key = `bgm_${scope}`, path = config.bgm_tracks![scope].path
     const start = browseStartDirectory(key, path, isFilePath(path))
@@ -754,6 +741,21 @@ export default function SinglePage() {
       addToast(message, 'error')
     } finally {
       setPreflightRunning(false)
+    }
+  }
+
+  const startVariantComparison = async () => {
+    const runConfig = ensureRunConfig()
+    if (!runConfig) return
+    setIsRunning(true)
+    try {
+      await api.startVariantComparison(runConfig)
+      setRightTab('tasks')
+      addToast('已开始生成提速前后对照', 'success')
+    } catch (error) {
+      addToast(error instanceof Error ? error.message : '启动对照测试失败', 'error')
+    } finally {
+      setIsRunning(false)
     }
   }
 
@@ -905,17 +907,18 @@ export default function SinglePage() {
             <FeatureHelp tutorial />
             <div className="flex shrink-0 items-center gap-1.5 rounded-[4px] border border-accent/45 bg-accent px-2.5 py-1 text-[12px] font-semibold leading-none text-background shadow-[0_0_0_1px_rgba(232,166,88,0.18),0_8px_24px_-14px_rgba(232,166,88,0.9)]">
               <span>联系我</span>
-              <button type="button" aria-label={contactVisible ? '隐藏微信联系方式' : '显示微信联系方式'} aria-pressed={contactVisible}
+              <button type="button" disabled={privacy} aria-label={contactVisible ? '隐藏微信联系方式' : '显示微信联系方式'} aria-pressed={contactVisible && !privacy}
                 onClick={() => setContactVisible((visible) => !visible)}
                 className="-my-1 -mr-1 flex h-6 w-6 items-center justify-center rounded-[3px] text-background/80 transition-colors hover:bg-background/15 hover:text-background focus:outline-none focus-visible:ring-1 focus-visible:ring-background"
                 title={contactVisible ? '隐藏联系方式' : '显示联系方式'}>
-                <EyeIcon open={contactVisible} />
+                <EyeIcon open={contactVisible && !privacy} />
               </button>
-              {contactVisible && <span className="border-l border-background/35 pl-1.5 font-mono">VX：18667026883</span>}
+              {contactVisible && !privacy && <span className="border-l border-background/35 pl-1.5 font-mono">VX：18667026883</span>}
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            <UpdateControl />
+            <PrivacyControl />
+            {import.meta.env.VITE_VARIANT_COMPARE !== '1' && <UpdateControl />}
             <button
               type="button"
               onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
@@ -1324,7 +1327,7 @@ export default function SinglePage() {
                           <span className="text-muted/60 tabular-nums shrink-0 w-7 text-right select-none">
                             {String(i + 1).padStart(3, '0')}
                           </span>
-                          <span className={`${color} whitespace-pre-wrap break-all`}>{l}</span>
+                          <span className={`${color} whitespace-pre-wrap break-all`}>{privateText(l, privacy, '日志内容已隐藏')}</span>
                         </div>
                       )
                     })
@@ -1360,13 +1363,13 @@ export default function SinglePage() {
                           {String(i + 1).padStart(2, '0')}
                         </span>
                         <div className="flex-1 min-w-0">
-                          <div className="text-[11px] text-foreground/85 font-mono truncate" title={f}>
-                            {f.split(/[\\/]/).pop()}
+                          <div className="text-[11px] text-foreground/85 font-mono truncate" title={privacy ? undefined : f}>
+                            {privacy ? '文件名已隐藏' : f.split(/[\\/]/).pop()}
                           </div>
                           {warning && (
                             <details className="mt-1 text-[10px] leading-4 text-accent">
-                              <summary className="cursor-pointer" title={warning}>有警告 · 后处理未完成</summary>
-                              <p className="mt-1 whitespace-pre-wrap break-all">{warning}</p>
+                              <summary className="cursor-pointer" title={privacy ? undefined : warning}>有警告 · 后处理未完成</summary>
+                              <p className="mt-1 whitespace-pre-wrap break-all">{privateText(warning, privacy, '警告详情已隐藏')}</p>
                             </details>
                           )}
                         </div>
@@ -1376,6 +1379,7 @@ export default function SinglePage() {
                           </span>
                         )}
                         <button
+                          disabled={privacy}
                           onClick={() => window.electronAPI?.openPath(f)}
                           className="text-[10px] text-muted-foreground hover:text-accent transition-colors px-1.5"
                         >
@@ -1387,133 +1391,38 @@ export default function SinglePage() {
                 </div>
               )}
 
-              {/* OUTPUT TRANSFORMER */}
               {rightTab === 'variant' && (
                 <div role="region" aria-label="成品去重变换设置" className="absolute inset-0 overflow-y-auto bg-background/70 px-5 py-5">
-                  <div className="flex items-center justify-between border-b border-border/[0.06] pb-4">
-                    <div>
-                      <div className="text-[13px] font-semibold text-foreground">成品去重变换<FeatureHelp topic="variants" title="成品变换" /></div>
-                      <div className="mt-1 font-mono text-[10px] text-muted-foreground">OUTPUT TRANSFORMER V2</div>
-                    </div>
-                    <label className="flex items-center gap-2 cursor-pointer">
-                      <span className={`text-[11px] ${config.enable_variants ? 'text-accent' : 'text-muted-foreground'}`}>
-                        {config.enable_variants ? '已开启' : '已关闭'}
-                      </span>
-                      <Checkbox
-                        checked={config.enable_variants}
-                        onCheckedChange={(v) => setConfig({ enable_variants: v as boolean })}
-                      />
+                  <div className="flex min-h-11 items-center justify-between gap-3 border-b border-border/[0.10] pb-3">
+                    <h2 className="text-sm font-semibold text-foreground">一刀不剪<FeatureHelp topic="variants" title="去重变换" /></h2>
+                    <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-foreground">
+                      <Checkbox aria-label="启用去重变换" checked={config.enable_variants}
+                        onCheckedChange={(value) => setConfig({ enable_variants: value === true })} />
+                      启用
                     </label>
                   </div>
-
-                  <div className={`space-y-4 pt-4 pb-2 transition-opacity ${config.enable_variants ? 'opacity-100' : 'pointer-events-none opacity-40'}`}>
-                    <div className="rounded-[5px] border border-border/[0.08] bg-foreground/[0.02] px-3 py-2.5 text-[11px] leading-5 text-foreground/80">
-                      只变换输出画面，不修改源素材、音频或时长；与混剪共用一次编码。变换先于软件新增的字幕和水印。
+                  <div className="space-y-2 pt-4">
+                    <div className="flex items-center justify-between text-sm text-foreground">
+                      <label htmlFor="variant-master-pct">总强度</label>
+                      <output htmlFor="variant-master-pct" className="font-mono tabular-nums">{config.variant_master_pct}%</output>
                     </div>
-
-                    <div>
-                      <div className="mb-2 text-[10px] uppercase tracking-[0.16em] text-muted-foreground">强度</div>
-                      <div className="grid grid-cols-3 gap-1 rounded-[5px] border border-border/[0.08] bg-foreground/[0.02] p-1">
-                        {([
-                          { value: 'mild', label: VARIANT_STRENGTH_INFO.mild.label },
-                          { value: 'balanced', label: VARIANT_STRENGTH_INFO.balanced.label },
-                          { value: 'strong', label: VARIANT_STRENGTH_INFO.strong.label },
-                        ] as const).map((item) => (
-                          <button
-                            key={item.value}
-                            type="button"
-                            onClick={() => {
-                              setConfig({ variant_strength: item.value })
-                              addToast(`${item.label}：${VARIANT_STRENGTH_INFO[item.value].description}`, 'info')
-                            }}
-                            className={`h-8 rounded-[3px] text-[11px] font-semibold transition-colors ${
-                              config.variant_strength === item.value
-                                ? 'bg-accent text-background'
-                                : 'text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground'
-                            }`}
-                          >
-                            {item.label}
-                          </button>
-                        ))}
-                      </div>
-                      <div className="mt-2 rounded-[4px] border border-accent/20 bg-accent/[0.05] px-3 py-2 text-[11px] leading-5 text-foreground/80">
-                        <span className="mr-1 font-semibold text-accent">
-                          {VARIANT_STRENGTH_INFO[config.variant_strength].label}：
-                        </span>
-                        {VARIANT_STRENGTH_INFO[config.variant_strength].description}
-                        <p className="mt-1 text-[10px] text-muted-foreground">强度只控制微裁切；勾选色彩变化后，也按强度调整色彩幅度。B 画面混合透明度单独设置。</p>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-border/[0.06] pt-3">
-                      <span className="text-[10px] uppercase tracking-[0.16em] text-muted-foreground">作用范围</span>
-                      <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-foreground/85">
-                        <Checkbox checked={config.variant_hook} onCheckedChange={(value) => setConfig({ variant_hook: value === true })} />Hook
-                      </label>
-                      <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-foreground/85">
-                        <Checkbox checked={config.variant_body} onCheckedChange={(value) => setConfig({ variant_body: value === true })} />Body
-                      </label>
-                      {config.enable_variants && !config.variant_hook && !config.variant_body && (
-                        <p className="w-full text-[10px] text-accent">未选择作用范围，本次不会产生画面变换。</p>
-                      )}
-                    </div>
-
-                    <div className="space-y-2 border-t border-border/[0.06] pt-3">
-                      <div className="text-[10px] uppercase tracking-[0.16em] text-muted-foreground">画面变化</div>
-                      <label className="flex cursor-pointer items-start gap-2 text-[11px] text-foreground/85">
-                        <Checkbox className="mt-0.5" checked={config.variant_crop} onCheckedChange={(value) => setConfig({ variant_crop: value === true })} />
-                        <span><span className="font-medium">微裁切</span><span className="ml-2 text-[10px] text-muted-foreground">每方向两侧合计上限：轻度 0.5% · 标准 1% · 增强 2%</span></span>
-                      </label>
-                      <label className="flex cursor-pointer items-center gap-2 text-[11px] text-foreground/85">
-                        <Checkbox checked={config.variant_color} onCheckedChange={(value) => setConfig({ variant_color: value === true })} />
-                        <span>轻微色彩变化<span className="ml-2 text-[10px] text-muted-foreground">仅勾选后启用，变化幅度随强度调整</span></span>
-                      </label>
-                      <label className="flex cursor-pointer items-center gap-2 text-[11px] text-foreground/85" title="随机镜像会翻转源画面已有的文字和 Logo。">
-                        <Checkbox checked={config.variant_mirror} onCheckedChange={(value) => setConfig({ variant_mirror: value === true })} />
-                        <span>允许随机镜像<span className="ml-2 text-[10px] text-amber-400">会翻转源画面文字 / Logo</span></span>
-                      </label>
-                    </div>
-
-                    <div className="space-y-2 border-t border-border/[0.06] pt-3">
-                      <label className="flex cursor-pointer items-center gap-2 text-[11px] text-foreground/85">
-                        <Checkbox checked={config.variant_blend_enabled} onCheckedChange={(value) => setConfig({ variant_blend_enabled: value === true })} />
-                        <span className="font-medium">B 画面混合</span>
-                        <span className="text-[10px] text-muted-foreground">可选；增加解码和滤镜耗时，只映射主片音轨</span>
-                      </label>
-                      <div className="flex min-w-0 items-center gap-2 pl-5">
-                        <input aria-label="B 画面视频路径" value={config.variant_blend_path} onChange={(event) => setConfig({ variant_blend_path: event.target.value })}
-                          placeholder="选择或粘贴视频路径" className="h-7 min-w-0 flex-1 rounded-[4px] border border-border/[0.10] bg-background-elev px-2 font-mono text-[10px] text-foreground outline-none placeholder:text-muted-foreground/55 focus:border-accent/70" />
-                        <button type="button" onClick={browseVariantBlend} className="h-7 shrink-0 rounded-[4px] border border-border/[0.08] px-2 text-[10px] text-foreground/85 hover:border-accent/50 hover:text-accent">选择视频</button>
-                        {config.variant_blend_path && <button type="button" onClick={() => setConfig({ variant_blend_path: '' })} className="h-7 shrink-0 rounded-[4px] border border-border/[0.08] px-2 text-[10px] text-muted-foreground hover:text-hot">清除</button>}
-                      </div>
-                      {config.variant_blend_enabled && (
-                        <>
-                          <div className="flex h-7 items-center gap-2 pl-5">
-                            <span className="shrink-0 text-[10px] text-muted-foreground">混合不透明度</span>
-                            <Slider ariaLabel="B 画面混合不透明度" value={[variantBlendOpacityPercent]} min={1} max={15} step={1}
-                              onValueChange={([value]) => setConfig({ variant_blend_opacity: value / 100 })} className="min-w-[90px] flex-1" />
-                            <span className="w-8 shrink-0 text-right font-mono text-[10px] text-accent">{variantBlendOpacityPercent.toFixed(0)}%</span>
-                          </div>
-                          <div className="flex items-center gap-2 pl-5">
-                            <span className="shrink-0 text-[10px] text-muted-foreground">B 画面结束时</span>
-                            <select aria-label="B 画面结束时的处理方式" value={config.variant_blend_eof} onChange={(event) => setConfig({ variant_blend_eof: event.target.value as 'loop' | 'freeze' | 'error' })}
-                              className="h-7 rounded-[4px] border border-border/[0.10] bg-background-elev px-2 text-[10px] text-foreground outline-none focus:border-accent/70">
-                              <option value="loop">循环补齐</option>
-                              <option value="freeze">定格末帧</option>
-                              <option value="error">跳过混合并提示</option>
-                            </select>
-                          </div>
-                        </>
-                      )}
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-x-5 gap-y-2 border-t border-border/[0.06] pt-3 font-mono text-[10px]">
-                      <div className="flex justify-between"><span className="text-muted-foreground">处理对象</span><span className="text-accent">最终成品</span></div>
-                      <div className="flex justify-between"><span className="text-muted-foreground">源素材</span><span className="text-ok">不修改</span></div>
-                      <div className="flex justify-between"><span className="text-muted-foreground">输出规格</span><span className="text-ok">保持</span></div>
-                      <div className="flex justify-between"><span className="text-muted-foreground">失败策略</span><span className="text-ok">保留原成品</span></div>
-                    </div>
+                    <input id="variant-master-pct" type="range" min={0} max={100} step={1}
+                      disabled={!config.enable_variants} value={config.variant_master_pct}
+                      aria-valuetext={`${config.variant_master_pct}%`}
+                      onChange={(event) => setConfig({ variant_master_pct: event.currentTarget.valueAsNumber })}
+                      className="h-11 w-full cursor-ew-resize accent-accent focus-visible:outline focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-40" />
+                    <p className="text-xs text-muted-foreground">推荐 40%。强度越高，画面、声音和节奏变化越明显。</p>
                   </div>
+                  {import.meta.env.VITE_VARIANT_COMPARE === '1' && (
+                    <div className="mt-5 space-y-2 border-t border-border/[0.10] pt-4">
+                      <button type="button" onClick={startVariantComparison}
+                        disabled={isRunning || preflightRunning || activeBenchmark || tasks.some(task => ['pending', 'running'].includes(task.status))}
+                        className="min-h-11 rounded-[4px] border border-accent/60 px-3 text-sm text-accent hover:bg-accent/10 focus-visible:outline focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-40">
+                        生成提速前后各 10 条
+                      </button>
+                      <p className="text-xs text-muted-foreground">两组都按当前强度处理，同编号一一对应。成片保存在输出目录的「提速对照」文件夹。</p>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1524,7 +1433,7 @@ export default function SinglePage() {
       {completionNotice && (
         <div className="fixed left-1/2 top-16 z-[1200] -translate-x-1/2 rounded-[6px] border border-ok/50 bg-background-elev px-7 py-4 text-center shadow-[0_20px_60px_-20px_rgba(155,214,107,0.8)]">
           <div className="text-[16px] font-semibold text-ok">任务完成</div>
-          <div className="mt-1 max-w-[520px] truncate text-[12px] text-foreground/80">{completionNotice}</div>
+          <div className="mt-1 max-w-[520px] truncate text-[12px] text-foreground/80">{privateText(completionNotice, privacy, '任务名称已隐藏')}</div>
         </div>
       )}
 

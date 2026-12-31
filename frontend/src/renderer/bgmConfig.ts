@@ -5,8 +5,12 @@ export function defaultBgmTrack(enabled = true): BgmTrack {
     short_behavior: 'loop', source_mode: 'start', overlap: .3 }
 }
 
+export function defaultBodyBgmTrack(): BgmTrack {
+  return { ...defaultBgmTrack(false), short_behavior: 'shuffle' }
+}
+
 export function migrateBgmConfig(saved: any): { tracks: BgmTracks; durationMode: 'clips' | 'bgm'; notice: string | null } {
-  const defaults = { full: defaultBgmTrack(), hook: defaultBgmTrack(false), body: defaultBgmTrack(false) }
+  const defaults = { full: defaultBgmTrack(), hook: defaultBgmTrack(false), body: defaultBodyBgmTrack() }
   if (saved.bgm_tracks) {
     const tracks = Object.fromEntries(Object.entries(defaults).map(([scope, track]) =>
       [scope, { ...track, ...saved.bgm_tracks[scope] }])) as BgmTracks

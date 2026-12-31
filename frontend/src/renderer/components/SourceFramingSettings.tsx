@@ -2,11 +2,13 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Slider } from './ui/slider'
 import { api, FramingPreview } from '../api/client'
+import { privateText, usePrivacy } from '../privacy'
 
 export function SourceFramingSettings({ scope, value, onChange, paths, resolution }: {
   scope: 'Hook' | 'Body'; value: string | number; onChange: (percent: number) => void
   paths: string[]; resolution: string
 }) {
+  const privacy = usePrivacy(state => state.enabled)
   const dialog = useRef<HTMLDialogElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
   const id = useId()
@@ -104,7 +106,7 @@ export function SourceFramingSettings({ scope, value, onChange, paths, resolutio
         <span className="text-xs text-muted-foreground">点击才取帧；调比例即时预览</span>
       </div>
       {loading && <p role="status" className="my-2 text-xs text-muted-foreground">正在读取素材，请稍候…</p>}
-      {previewError && <p role="alert" className="my-2 text-xs text-hot">{previewError}</p>}
+      {previewError && <p role="alert" className="my-2 text-xs text-hot">{privateText(previewError, privacy, '预览详情已隐藏')}</p>}
       {preview ? <div className="mt-3" aria-label={`${scope}真实素材预览`}>
         <div className="flex items-start justify-center gap-3">
           {[100, percent].map((zoom, index) => <figure key={index} className="min-w-0 flex-1">
@@ -116,7 +118,7 @@ export function SourceFramingSettings({ scope, value, onChange, paths, resolutio
             </div>
           </figure>)}
         </div>
-        <p className="mt-2 truncate text-xs text-muted-foreground" title={preview.file_path}>{preview.file_path.split(/[\\/]/).pop()} · {preview.time_seconds.toFixed(2)} 秒</p>
+        <p className="mt-2 truncate text-xs text-muted-foreground" title={privacy ? undefined : preview.file_path}>{privacy ? '文件名已隐藏' : preview.file_path.split(/[\\/]/).pop()} · {preview.time_seconds.toFixed(2)} 秒</p>
         <p className="mt-1 text-xs text-muted-foreground">按当前输出比例预览，不含软件新增字幕、水印或变换；仅代表这条素材。</p>
       </div> : <svg className="my-3 h-20 w-full text-accent" viewBox="0 0 200 92" role="img" aria-label="示意图：保留画面中心，裁去四周">
         <rect x="10" y="6" width="180" height="80" rx="3" fill="currentColor" fillOpacity=".08" stroke="currentColor" strokeOpacity=".35" />

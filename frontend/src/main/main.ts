@@ -11,16 +11,40 @@ import { createDirectoryActions } from './directoryActions'
 import type { DirectoryAction } from '../shared/directory'
 import { UpdateManager } from './updateManager'
 import { createUpdateDemo } from './updateDemo'
+import { WindowsUpdateInstaller, installStartupNotice, saveInstallRecord } from './windowsUpdate'
 import { DEFAULT_UPDATE_PREFERENCES } from './updateProtocol'
 import { UPDATE_PUBLIC_KEY } from '../shared/updatePublicKey'
 import type { UpdateActivity, UpdatePreferences, UpdateTestScenario } from '../shared/updates'
 
+const variantComparison = import.meta.env.VITE_VARIANT_COMPARE === '1'
 let mainWindow: BrowserWindow | null = null
 let backendProcess: ChildProcess | null = null
 let isQuitting = false
 let updateManager: UpdateManager | null = null
 let updateDemo: UpdateManager | null = null
+let updateHandoff = false
+const windowsInstaller = new WindowsUpdateInstaller()
 const activeUpdater = () => updateDemo ?? updateManager
+
+async function setBackendUpdateLock(locked: boolean) {
+  if (!backendVerified) throw new Error('无法确认当前后台，不允许更新')
+  const response = await fetch(`http://127.0.0.1:${backendPort}/api/runtime/update-lock?locked=${locked}`, {
+    method: 'POST', headers: { 'X-VideoMatrix-Instance': backendInstance }, signal: AbortSignal.timeout(3000),
+  })
+  if (!response.ok) throw new Error(response.status === 409 ? '任务状态已改变，请等待生产或停止清理结束后再更新' : '后台未能进入安全更新状态')
+  const result = await response.json()
+  if (result.locked !== locked || (locked && result.busy)) throw new Error('后台更新状态异常，已取消安装')
+  return result as UpdateActivity & { locked: boolean }
+}
+
+async function waitBackendExit(child: ChildProcess | null): Promise<void> {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => { child.removeListener('exit', done); reject(new Error('后台进程仍未退出，已阻止覆盖安装')) }, 5000)
+    const done = () => { clearTimeout(timer); resolve() }
+    child.once('exit', done)
+  })
+}
 
 async function updateActivity(): Promise<UpdateActivity> {
   if (!backendVerified || isQuitting) throw new Error('后端尚未就绪')
@@ -30,6 +54,7 @@ async function updateActivity(): Promise<UpdateActivity> {
 }
 
 function setupUpdates() {
+  if (variantComparison) return
   updateManager = new UpdateManager({
     version: app.getVersion(), platform: `${process.platform}-${process.arch}`, development: !app.isPackaged,
     publicKey: UPDATE_PUBLIC_KEY, cacheDir: path.join(app.getPath('userData'), 'update-cache'),
@@ -40,10 +65,10 @@ function setupUpdates() {
       const mac = process.platform === 'darwin'
       const detail = [
         activity.resumable ? `有 ${activity.resumable} 个未完成任务，重启后不能继续旧任务；已有成片保留。` : '已有成片、素材、配置和使用记录保留。',
-        mac ? '将打开 DMG，请先退出 VideoMatrix，再将新版拖入应用程序。Mac 包目前未开发者签名及公证。' : '将启动 Windows 安装向导并退出当前软件，请按向导完成安装。',
+        mac ? '将打开 DMG，请先退出 VideoMatrix，再将新版拖入应用程序。Mac 包目前未开发者签名及公证。' : '将退出当前软件，静默更新到原安装目录，完成后自动重新打开。无需安装向导；系统要求权限时仍可能出现授权提示。',
       ].join('\n\n')
       const answer = await dialog.showMessageBox(mainWindow!, { type: 'question', title: '确认更新 VideoMatrix', message: '是否现在安装新版？', detail,
-        buttons: ['稍后', mac ? '打开 DMG' : '开始安装'], defaultId: 0, cancelId: 0 })
+        buttons: ['稍后', mac ? '打开 DMG' : '更新并重启'], defaultId: 0, cancelId: 0 })
       if (answer.response !== 1) return false
       if ((await updateActivity()).busy) throw new Error('任务状态已改变，请等待生产结束后再安装')
       // The confirmation can stay open for minutes; revalidate after it closes.
@@ -53,16 +78,42 @@ function setupUpdates() {
         const error = await shell.openPath(installer)
         if (error) throw new Error(error)
       } else {
-        await new Promise<void>((resolve, reject) => {
-          const child = spawn(installer, [], { detached: true, stdio: 'ignore', windowsHide: false })
-          child.once('error', reject)
-          child.once('spawn', () => { child.unref(); resolve() })
+        if (!app.isPackaged || process.platform !== 'win32') throw new Error('只有 Windows 正式安装版可以静默更新')
+        let previousBackend: ChildProcess | null = null
+        const statusFile = path.join(app.getPath('userData'), 'update-install-status.json')
+        await windowsInstaller.install({ installer, executable: process.execPath, fromVersion: app.getVersion(),
+          targetVersion: updateManager!.snapshot().version!, record: record => saveInstallRecord(statusFile, record),
+          prepare: async () => {
+            const reserved = await setBackendUpdateLock(true)
+            if (isQuitting) throw new Error('软件正在退出，已取消更新')
+            if (reserved.resumable > activity.resumable) throw new Error('未完成任务数量已变化，请重新确认更新；已有结果保留')
+            updateHandoff = true
+            previousBackend = backendProcess
+            await stopBackend()
+            await waitBackendExit(previousBackend)
+          },
+          recover: async () => {
+            if (isQuitting) return
+            try {
+              if (previousBackend && previousBackend.exitCode === null && previousBackend.signalCode === null) {
+                backendProcess = previousBackend
+                const health = await fetch(`http://127.0.0.1:${backendPort}/api/health`, { signal: AbortSignal.timeout(2500) }).then(result => result.json())
+                validateIdentity({ ...health, port: backendPort }, app.getVersion(), backendInstance)
+                backendVerified = true
+              } else if (!backendVerified) await startBackend()
+              await setBackendUpdateLock(false)
+            } finally { updateHandoff = false }
+          },
+          quit: shutdownApp,
         })
-        await shutdownApp()
       }
       return true
     },
   })
+  if (process.platform === 'win32') {
+    const notice = installStartupNotice(path.join(app.getPath('userData'), 'update-install-status.json'), app.getVersion(), process.execPath)
+    if (notice) updateManager.showInstallNotice(notice)
+  }
   updateManager.start()
   logDev('在线更新器已初始化；开发版不自动检查或执行安装。')
 }
@@ -70,7 +121,7 @@ ipcMain.handle('updates:state', () => activeUpdater()?.snapshot())
 ipcMain.handle('updates:check', () => activeUpdater()?.check())
 ipcMain.handle('updates:download', () => activeUpdater()?.download())
 ipcMain.handle('updates:pause', () => activeUpdater()?.pause())
-ipcMain.handle('updates:install', () => activeUpdater()?.install())
+ipcMain.handle('updates:install', event => { assertDirectorySender(event); return activeUpdater()?.install() })
 ipcMain.handle('updates:presets', () => structuredClone(DEFAULT_UPDATE_PREFERENCES.sources))
 ipcMain.handle('updates:probe', (event, preferences: UpdatePreferences) => {
   assertDirectorySender(event)
@@ -101,7 +152,7 @@ ipcMain.handle('updates:reveal', async () => {
 
 const PREPARE_ARG = '--videomatrix-prepare='
 const PREPARE_FIELDS = new Set([
-  'hook_full_duration',
+  'hook_full_duration', 'finished_hook',
   'task_name', 'hook_dir', 'body_dirs', 'body_mode', 'body_groups', 'bgm_dir', 'voice_dir', 'srt_dir',
   'hook_zoom_percent', 'body_zoom_percent',
   'watermark_path', 'base_out_dir', 't_hook', 't_body', 'total_clips',
@@ -112,10 +163,7 @@ const PREPARE_FIELDS = new Set([
   'apply_voice_to_hook', 'apply_srt_to_hook', 'apply_watermark_to_hook',
   'enable_srt', 'subtitle_y_percent', 'subtitle_font_size_percent', 'enable_gpu',
   'concurrent_tasks', 'enable_variants',
-  'variant_strength', 'variant_hook', 'variant_body', 'variant_mirror',
-  'variant_frame_mix', 'variant_seed',
-  'variant_crop', 'variant_color', 'variant_blend_enabled', 'variant_blend_path',
-  'variant_blend_opacity', 'variant_blend_eof', 'variant_protected_regions',
+  'variant_master_pct', 'variant_seed',
   'enable_random_cover',
   'random_cover_mode',
 ])
@@ -123,6 +171,29 @@ const PREPARE_FIELDS = new Set([
 interface PrepareRequest {
   config: Record<string, unknown>
   ackPath: string
+  action: 'prepare' | 'preflight' | 'render'
+  id: string
+  confirm: boolean
+  deadline: number
+}
+
+async function dispatchPrepare(request: PrepareRequest) {
+  const win = mainWindow
+  if (!win || !request.ackPath && request.action !== 'prepare') return
+  const payload = JSON.stringify({
+    action: request.action, id: request.id, config: request.config,
+    confirm: request.confirm, deadline: request.deadline,
+  }).replace(/</g, '\\u003c')
+  let result
+  try {
+    result = await win.webContents.executeJavaScript('window.vmPrepared(' + payload + ')')
+  } catch {
+    result = { ok: false, render_started: null, message: '无法确认界面处理结果，请检查任务列表。' }
+  }
+  if (!request.ackPath) return
+  try {
+    fs.writeFileSync(request.ackPath, JSON.stringify(result), { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+  } catch (error) { errorDev('[Agent] acknowledgement failed: ' + String(error)) }
 }
 
 function readPrepareUpdate(argv: string[]): PrepareRequest | null {
@@ -138,17 +209,30 @@ function readPrepareUpdate(argv: string[]): PrepareRequest | null {
       version?: number
       config?: Record<string, unknown>
       ack_path?: string
+      action?: string
+      prepared_id?: string
+      confirm_start?: boolean
+      deadline?: number
     }
-    if (payload.version !== 1 || !payload.config || typeof payload.config !== 'object') return null
+    const follow = payload.version === 2
+    if (follow) {
+      if (!['render', 'preflight'].includes(payload.action || '') ||
+          !/^[a-f0-9-]{36}$/.test(payload.prepared_id || '') ||
+          typeof payload.deadline !== 'number' || payload.deadline > Date.now() + 180000) return null
+    } else if (payload.version !== 1 || !payload.config || typeof payload.config !== 'object') return null
     const ackPath = typeof payload.ack_path === 'string' ? path.resolve(payload.ack_path) : ''
     const validAckPath = ackPath
       && path.dirname(ackPath).toLowerCase() === tempDir
       && path.basename(ackPath).startsWith('videomatrix-prepare-ack-')
     return {
       config: Object.fromEntries(
-        Object.entries(payload.config).filter(([key]) => PREPARE_FIELDS.has(key))
+        Object.entries(follow ? {} : payload.config || {}).filter(([key]) => PREPARE_FIELDS.has(key))
       ),
       ackPath: validAckPath ? ackPath : '',
+      action: follow ? (payload.action === 'render' ? 'render' : 'preflight') : 'prepare',
+      id: follow ? payload.prepared_id! : randomUUID(),
+      confirm: follow && payload.confirm_start === true,
+      deadline: payload.deadline || 0,
     }
   } catch (error) {
     errorDev(`[Agent] failed to read prepare payload: ${String(error)}`)
@@ -162,7 +246,8 @@ const isDev = process.env.NODE_ENV === 'development'
 let backendPort = 0
 const backendInstance = randomUUID()
 let backendVerified = false
-const runtimeFile = path.join(process.env.APPDATA || os.homedir(), 'VideoMatrix', 'desktop-runtime.json')
+const backendStateRoot = variantComparison ? app.getPath('userData') : process.env.APPDATA || os.homedir()
+const runtimeFile = path.join(backendStateRoot, 'VideoMatrix', 'desktop-runtime.json')
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 let pendingPrepareRequest = hasSingleInstanceLock ? readPrepareUpdate(process.argv) : null
 
@@ -203,7 +288,13 @@ async function startBackend(): Promise<void> {
     [...(bundled ? [] : ['run_backend.py']), '--port', '0', '--host', '127.0.0.1'], {
       cwd: bundled ? path.dirname(bundled) : getDevBackendDir(),
       stdio: 'pipe', windowsHide: true, detached: process.platform !== 'win32',
-      env: { ...process.env, VIDEOMATRIX_INSTANCE: backendInstance, PYTHONIOENCODING: 'utf-8' },
+      env: {
+        ...process.env,
+        VIDEOMATRIX_INSTANCE: backendInstance,
+        VIDEOMATRIX_VARIANT_COMPARE: variantComparison ? '1' : '0',
+        ...(variantComparison ? { APPDATA: backendStateRoot } : {}),
+        PYTHONIOENCODING: 'utf-8',
+      },
     })
   backendProcess = child
   let errors = ''
@@ -338,7 +429,7 @@ function createWindow() {
     maximizable: false,
     fullscreenable: false,
     autoHideMenuBar: true,
-    title: `VideoMatrix ${app.getVersion()}`,
+    title: `VideoMatrix ${app.getVersion()}${variantComparison ? ' 对照测试版' : ''}`,
     webPreferences: {
       preload: path.join(__dirname, '../preload/preload.js'),
       contextIsolation: true,
@@ -366,20 +457,11 @@ function createWindow() {
     if (!mainWindow || !pendingPrepareRequest) return
     const request = pendingPrepareRequest
     pendingPrepareRequest = null
-    const serialized = JSON.stringify(request.config).replace(/</g, '\\u003c')
-    void mainWindow.webContents.executeJavaScript(`
-      (() => {
-        let current = {};
-        try { current = JSON.parse(localStorage.getItem('vm-config') || '{}'); } catch {}
-        localStorage.setItem('vm-config', JSON.stringify({ ...current, ...${serialized} }));
-      })()
-    `).then(() => {
-      if (request.ackPath) fs.writeFileSync(request.ackPath, '{"ok":true}', 'utf8')
-      mainWindow?.webContents.reload()
-    })
+    void dispatchPrepare(request)
   })
 
   mainWindow.on('close', (event) => {
+    if (updateHandoff && !isQuitting) { event.preventDefault(); return }
     if (!isQuitting) {
       event.preventDefault()
       void shutdownApp()
@@ -575,11 +657,13 @@ if (!hasSingleInstanceLock) {
 } else {
   app.on('second-instance', (_event, commandLine) => {
     const request = readPrepareUpdate(commandLine)
-    if (request) pendingPrepareRequest = request
+    if (request) {
+      if (mainWindow && !mainWindow.webContents.isLoadingMainFrame()) void dispatchPrepare(request)
+      else pendingPrepareRequest = request
+    }
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore()
       mainWindow.focus()
-      if (request) mainWindow.webContents.reload()
     }
   })
 
@@ -606,6 +690,7 @@ if (!hasSingleInstanceLock) {
   })
 
   app.on('before-quit', event => {
+    if (updateHandoff && !isQuitting) { event.preventDefault(); return }
     if (!isQuitting) {
       event.preventDefault()
       void shutdownApp()

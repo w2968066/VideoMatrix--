@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useStore } from '../store'
+import { privateText, usePrivacy } from '../privacy'
 import type { UpdatePreferences, UpdateState, UpdateSource, UpdateSourceCheck, UpdateTestScenario } from '../../shared/updates'
 
 const PHASES: Record<UpdateState['phase'], string> = {
@@ -9,6 +10,7 @@ const PHASES: Record<UpdateState['phase'], string> = {
 }
 const size = (bytes: number) => `${(bytes / 1024 ** 2).toFixed(1)} MB`
 export default function UpdateControl() {
+  const privacy = usePrivacy(state => state.enabled)
   const dialog = useRef<HTMLDialogElement>(null)
   const [state, setState] = useState<UpdateState | null>(null)
   const [draft, setDraft] = useState<UpdatePreferences | null>(null)
@@ -54,19 +56,19 @@ export default function UpdateControl() {
       <div className="help-heading"><h2 id="update-dialog-title">在线更新</h2><button type="button" onClick={() => dialog.current?.close()} aria-label="关闭在线更新">关闭</button></div>
       <div className="update-summary">
         <div className="flex justify-between gap-3"><span>当前版本 <span className="font-mono">{state?.currentVersion ?? '—'}</span>{state?.development && ' · 开发版'}{state?.testMode && ' · 演练中'}</span><span className="text-accent">{state ? PHASES[state.phase] : '等待更新器'}</span></div>
-        {state?.version && <p>目标版本 <span className="font-mono">{state.version}</span>{state.source && ` · ${state.source}`}</p>}
-        <p className="update-message" role="status" aria-live="polite">{state?.message ?? '初始化后可检查新版。'}</p>
+        {state?.version && <p>目标版本 <span className="font-mono">{state.version}</span>{!privacy && state.source && ` · ${state.source}`}</p>}
+        <p className="update-message" role="status" aria-live="polite">{privateText(state?.message ?? '初始化后可检查新版。', privacy, '更新详情已隐藏')}</p>
         {!!state?.total && <><progress className="update-progress" value={state.received} max={state.total} aria-label="安装包下载进度" /><p className="font-mono text-xs">{size(state.received)} / {size(state.total)} · {percent}%</p></>}
       </div>
-      {error && <p className="text-hot whitespace-pre-wrap" role="alert">{error}</p>}
+      {error && <p className="text-hot whitespace-pre-wrap" role="alert">{privateText(error, privacy, '错误详情已隐藏')}</p>}
       <div className="update-actions">
         <button type="button" disabled={!state || locked} onClick={() => void run(() => window.electronAPI.checkUpdates())}>检查更新</button>
         {state?.version && !ready && <button type="button" disabled={locked} onClick={() => void run(() => window.electronAPI.downloadUpdate())}>下载 / 继续</button>}
         {state && ['checking', 'waiting', 'downloading', 'verifying'].includes(state.phase) && <button type="button" onClick={() => void window.electronAPI.pauseUpdate().catch(reason => setError(String(reason)))}>暂停</button>}
-        {ready && !state.testMode && <><button type="button" className="update-primary" disabled={locked || state.development || tasksBusy || state.busy} onClick={() => void run(() => window.electronAPI.installUpdate())}>{state.platform.startsWith('darwin') ? '打开 DMG 安装' : '确认安装更新'}</button>
-          <button type="button" disabled={locked} onClick={() => void run(() => window.electronAPI.revealUpdate())}>安装包目录</button></>}
+        {ready && !state.testMode && <><button type="button" className="update-primary" disabled={privacy || locked || state.development || tasksBusy || state.busy} onClick={() => void run(() => window.electronAPI.installUpdate())}>{state.platform.startsWith('darwin') ? '打开 DMG 安装' : '更新并重启'}</button>
+          <button type="button" disabled={privacy || locked} onClick={() => void run(() => window.electronAPI.revealUpdate())}>安装包目录</button></>}
       </div>
-      <p className="update-hint">混剪 / 压测期间暂停下载，停止清理结束后才可安装。重启不能恢复旧任务的续跑记录，已有成片保留。开发版只检查、下载，不执行安装。</p>
+      <p className="update-hint">Windows 确认后静默更新并自动打开新版，系统需要权限时仍可能提示。混剪 / 压测期间暂停下载，停止清理结束后才可安装。重启不能恢复旧任务的续跑记录，已有成片保留。开发版只检查、下载，不执行安装。</p>
       {state?.development && <div className="update-summary">
         <strong>更新演练 · 不安装、不改原配置</strong>
         <p className="update-hint">进入演练 → 检查更新 → 下载 / 继续。下载时可暂停再继续；999.0.0 是虚拟版本，1 MB 为本地测试数据，不代表真实网络速度。</p>
@@ -81,8 +83,9 @@ export default function UpdateControl() {
           })}>{state.testMode ? '退出演练' : '进入更新演练'}</button>
         </div>
       </div>}
-      {state?.notes.length ? <details className="update-notes" open><summary>本版更新内容</summary><div>{state.notes.map((note, index) => <p key={index}>{note}</p>)}</div></details> : null}
-      {draft && !state?.testMode && <details className="update-sources"><summary>下载源与自动更新设置</summary>
+      {!privacy && state?.notes.length ? <details className="update-notes" open><summary>本版更新内容</summary><div>{state.notes.map((note, index) => <p key={index}>{note}</p>)}</div></details> : null}
+      {privacy && <p className="update-hint">隐私模式下，下载源地址与详细信息已隐藏；关闭隐私模式后可查看或安装。</p>}
+      {draft && !privacy && !state?.testMode && <details className="update-sources"><summary>下载源与自动更新设置</summary>
         <div className="update-actions">
           <button type="button" disabled={locked || tasksBusy} onClick={() => void run(async () => {
             if (!window.electronAPI.probeUpdateSources) throw new Error('需重启测试版才能检测下载源')
