@@ -16,7 +16,7 @@ if getattr(sys, 'frozen', False):
 app = FastAPI(
     title="VideoMatrix API",
     description="VideoMatrix 短视频矩阵自动化混剪后端 API",
-    version="2.9.0"
+    version="2.9.1"
 )
 
 app.add_middleware(

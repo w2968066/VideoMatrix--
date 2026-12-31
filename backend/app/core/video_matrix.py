@@ -966,7 +966,7 @@ class VideoMatrixCore:
                 graph_path = os.path.join(workspace['bgm_graph_path'], 'filter.txt')
                 with open(graph_path, 'w', encoding='utf-8', newline='\n') as graph_file:
                     graph_file.write(graph)
-                command.extend(['-filter_complex_script', graph_path, '-map', video])
+                command.extend(['-/filter_complex', graph_path, '-map', video])
             else:
                 command.extend(['-filter_complex', graph, '-map', video])
             if audio:
